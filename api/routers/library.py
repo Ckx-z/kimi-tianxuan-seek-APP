@@ -9,10 +9,14 @@ collection/tag`）+ 集合（树）/标签/笔记 + 跨文献数值检索 + 关�
 
 from __future__ import annotations
 
+import json
 import logging
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response
+from starlette.concurrency import run_in_threadpool
+
+from src.literature import collection_store
 
 from ..schemas import (FigureCaptionBatchRequest, FigureCaptionRequest,
                        LibraryAnnotationCreate, LibraryAnnotationUpdate,
@@ -104,6 +108,92 @@ def library_paper(paper_id: str):
         return rec
     finally:
         conn.close()
+
+
+def _collection_paper(paper_id: str) -> dict:
+    db, conn = _open()
+    try:
+        paper = db.get_paper(conn, paper_id)
+        if paper is None:
+            raise HTTPException(404, f"文献不存在: {paper_id}")
+        return paper
+    finally:
+        conn.close()
+
+
+async def _collection_payload(request: Request, max_bytes: int) -> dict:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            raise HTTPException(400, "采集请求超过大小限制")
+        body.extend(chunk)
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise HTTPException(400, "采集请求必须为有效的 UTF-8 JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "采集请求必须为 JSON 对象")
+    return payload
+
+
+def _save_collection(paper_id: str, payload: dict, *, importing: bool) -> dict:
+    paper = _collection_paper(paper_id)
+    try:
+        if importing:
+            return collection_store.publish_package(
+                paper_id, paper.get("doi"), payload["package"],
+                payload["expected_revision"], note=payload.get("note"),
+            )
+        return collection_store.update_collection(
+            paper_id, payload["status"], payload["note"], payload["expected_revision"],
+        )
+    except collection_store.RevisionConflict as exc:
+        raise HTTPException(409, {"message": str(exc), "current_revision": exc.current_revision}) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/papers/{paper_id}/collection")
+def library_get_collection(paper_id: str):
+    _collection_paper(paper_id)
+    return collection_store.get_collection(paper_id)
+
+
+@router.patch("/papers/{paper_id}/collection")
+async def library_update_collection(paper_id: str, request: Request):
+    payload = await _collection_payload(request, collection_store.MAX_NOTE_LENGTH * 12 + 2048)
+    if payload.keys() != {"status", "note", "expected_revision"}:
+        raise HTTPException(400, "采集状态请求需要 status、note、expected_revision")
+    return await run_in_threadpool(_save_collection, paper_id, payload, importing=False)
+
+
+@router.get("/papers/{paper_id}/collection/package")
+def library_download_collection_package(paper_id: str):
+    _collection_paper(paper_id)
+    result = collection_store.get_package(paper_id)
+    if result is None:
+        raise HTTPException(404, "该文献暂无采集包")
+    payload, digest = result
+    return Response(
+        payload,
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="collection-{digest[:12]}.json"',
+            "ETag": f'"{digest}"',
+        },
+    )
+
+
+@router.post("/papers/{paper_id}/collection/package")
+async def library_import_collection_package(paper_id: str, request: Request):
+    limit = collection_store.MAX_PACKAGE_BYTES + collection_store.MAX_NOTE_LENGTH * 12 + 2048
+    payload = await _collection_payload(request, limit)
+    if (not {"package", "expected_revision"}.issubset(payload)
+            or payload.keys() - {"package", "expected_revision", "note"}):
+        raise HTTPException(400, "采集包请求需要 package、expected_revision，note 可选")
+    if "note" in payload and not isinstance(payload["note"], str):
+        raise HTTPException(400, "采集备注必须是字符串")
+    return await run_in_threadpool(_save_collection, paper_id, payload, importing=True)
 
 
 @router.patch("/papers/{paper_id}")
@@ -602,6 +692,9 @@ def library_gnn_enqueue(collection_id: str | None = None, tag: str | None = None
                         dry_run: bool = False):
     """批量把文献正样本推入 GNN 反馈队列（幂等；dry_run 只预览）。
 
+    **训练门禁（F1）**：与单条 /to-gnn-feedback 同一套 training_readiness 校验，
+    未通过人工核验/证据定位/结果明确的条目一律不入队，返回 blocked 与原因统计。
+
     权重分层：用户确认过的条目 weight=2.0，LLM 提取未复核 weight=1.0；
     每条反馈的 refs 带 `paper:<id>` / `entry:<id>` / `doi:<doi>` 以便溯源。
     """
@@ -959,9 +1052,9 @@ def library_reading_inbox_ingest(inbox_id: str, title: str = "",
 
     链路（与「添加文献」一致，已核对源码）：
       ① 复用 literature 路由的 `extract_pdf` 从 PDF 抽元数据草稿（best-effort）
-      ② `resolver.append_paper(entry)` 建条目（DOI 重复 → 409，不重复入库）
+      ② DOI 已有则复用条目，否则 `resolver.append_paper(entry)` 建条目
       ③ `attachments.save_pdf(..., role='main')` 把 PDF 挂到该条目
-      ④ 标收件箱 `ingested` 并回填 `paper_id`
+      ④ 附件保存成功后才标收件箱 `ingested` 并回填 `paper_id`
     解析（抽取条目/图片/摘要，耗 token）不在本端点内执行 —— 由前端确认后
     调用既有 `POST /api/literature/{paper_id}/parse`，避免"不点也烧钱"。
     """
@@ -979,6 +1072,33 @@ def library_reading_inbox_ingest(inbox_id: str, title: str = "",
         if not p.is_file():
             raise HTTPException(404, "收件箱文件已丢失")
         data = p.read_bytes()
+
+        try:
+            from literature import resolver, attachments as att
+        except ImportError:  # pragma: no cover
+            from src.literature import resolver, attachments as att
+
+        def save_main_attachment(pid: str) -> dict:
+            # This inbox endpoint has always imported the PDF as main text.
+            # A matching DOI does not imply that a new file is SI. Explicit SI
+            # uploads continue to use the separate attachments endpoint.
+            try:
+                return att.save_pdf(pid, rec["filename"], data, role="main")
+            except att.AttachmentError as exc:
+                raise HTTPException(400, f"文献 #{pid} 的主文附件保存失败，收件箱未完成入库：{exc}") from exc
+            except OSError as exc:
+                raise HTTPException(500, f"文献 #{pid} 的主文附件保存失败，收件箱未完成入库：{type(exc).__name__}") from exc
+
+        # Replaying an inbox item (including a retry after attachment failure)
+        # must reuse its recorded parent even if metadata extraction is disabled
+        # or temporarily unavailable. save_pdf handles content-level dedupe.
+        linked_pid = str(rec.get("paper_id") or "").strip()
+        if linked_pid and resolver.resolve_paper(linked_pid) is not None:
+            attach = save_main_attachment(linked_pid)
+            _reading().set_inbox_state(conn, inbox_id, "ingested", paper_id=linked_pid)
+            return {"paper_id": linked_pid, "reused_existing": True,
+                    "inbox_id": inbox_id, "attachment": attach,
+                    "message": "收件箱已关联既有文献，主文附件已保存或复用"}
 
         # ① 抽元数据（失败不阻塞入库，标题可用参数兜底）
         draft: dict = {}
@@ -999,20 +1119,16 @@ def library_reading_inbox_ingest(inbox_id: str, title: str = "",
             raise HTTPException(
                 400, "无法从 PDF 识别标题：请在「科研知识库 → 添加文献」补录标题后入库")
 
-        # ② 建条目（DOI 重复则拒绝，避免重复入库）
-        try:
-            from literature import resolver
-        except ImportError:  # pragma: no cover
-            from src.literature import resolver  # type: ignore
+        # ② 建条目（DOI 重复则复用，仍需保存本次主文附件）
         doi = resolver.normalize_doi(str(draft.get("doi") or ""))
         if doi:
             hit = resolver.find_by_doi(doi)
             if hit:
-                # 已有同 DOI 文献 → 直接把收件箱指向它，不再新建
+                attach = save_main_attachment(str(hit[0]))
                 _reading().set_inbox_state(conn, inbox_id, "ingested",
                                            paper_id=str(hit[0]))
                 return {"paper_id": str(hit[0]), "reused_existing": True,
-                        "inbox_id": inbox_id,
+                        "inbox_id": inbox_id, "attachment": attach,
                         "message": "该 DOI 已在文献库中，收件箱条目已指向既有文献"}
         from datetime import datetime
         entry = {
@@ -1039,16 +1155,10 @@ def library_reading_inbox_ingest(inbox_id: str, title: str = "",
         except Exception as exc:  # noqa: BLE001  (# pragma: no cover)
             logger.warning("文献节点入图失败（已入库，可重试）：%s", exc)
 
-        # ③ 挂附件（主文）
-        try:
-            from literature import attachments as att
-        except ImportError:  # pragma: no cover
-            from src.literature import attachments as att  # type: ignore
-        attach: dict | None = None
-        try:
-            attach = att.save_pdf(pid, rec["filename"], data, role="main")
-        except att.AttachmentError as exc:
-            logger.warning("附件保存失败（条目已建）：%s", exc)
+        # Remember the created parent without claiming completion. If saving
+        # the attachment fails, a retry can reuse it without a duplicate paper.
+        _reading().set_inbox_state(conn, inbox_id, rec["state"], paper_id=pid)
+        attach = save_main_attachment(pid)
 
         # ④ 收件箱收尾
         _reading().set_inbox_state(conn, inbox_id, "ingested", paper_id=pid)
@@ -1069,6 +1179,27 @@ def _hybrid_search():
     except ImportError:  # pragma: no cover
         from src.literature import hybrid_search  # type: ignore
     return hybrid_search
+
+
+@router.get("/search/fulltext")
+def library_fulltext_search(
+        q: str = Query(..., min_length=1, max_length=512),
+        paper_id: str | None = None,
+        role: str | None = Query(None, pattern="^(main|si)$"),
+        top_k: int = Query(10, ge=1, le=10)):
+    """Search indexed PDF pages without reading or rewriting the paper store."""
+    from src.literature import fulltext
+
+    try:
+        result = fulltext.search_fulltext(q, paper_id=paper_id, role=role, top_k=top_k)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    for hit in result['results']:
+        hit['source_locator'].pop('path', None)
+        context = hit.get('identity_context')
+        if context is not None:
+            hit['identity_context'] = {'is_preferred': context['is_preferred']}
+    return result
 
 
 @router.get("/search/hybrid")

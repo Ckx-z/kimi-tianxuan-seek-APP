@@ -46,6 +46,45 @@ export const PROGRESS_OPTIONS: { value: RecordProgress; label: string }[] = [
   { value: 'xrd_done', label: 'XRD 已完成' },
 ];
 
+/** 实验结果取值（与后端 VALID_OUTCOMES 同源） */
+export type RecordOutcome = 'film' | 'partial' | 'failed';
+
+/** 实验结果三选（成膜 / 部分成膜 / 失败；进行中整组禁用不可选） */
+export const OUTCOME_OPTIONS: { value: RecordOutcome; label: string }[] = [
+  { value: 'film', label: '成膜' },
+  { value: 'partial', label: '部分成膜' },
+  { value: 'failed', label: '失败' },
+];
+
+/**
+ * v2.2.0.1 表单联动「进行中不记结果」：实验进展为「实验进行中」时，
+ * 实验结果不可选（选择器整组禁用、提交空串 ""）。
+ * 口径与后端 store.RUNNING_PROGRESS / EMPTY_OUTCOME 一致。
+ */
+export function outcomeDisabled(progress?: string | null): boolean {
+  return String(progress ?? '') === 'running';
+}
+
+/** 结果选择器禁用（进展=实验进行中）时的常驻中文说明 */
+export const OUTCOME_RUNNING_HINT =
+  '实验进行中不填实验结果；改为「实验结束」或「XRD 已完成」后即可选择。';
+
+/** 结果取值中文名（空值显示「未定」，与 OUTCOME_META 一致） */
+export function outcomeLabel(value?: string | null): string {
+  const key = String(value ?? '');
+  return OUTCOME_META[key]?.label ?? (key || '未定');
+}
+
+/** 编辑既有记录时：原结果会在保存后被清空（不静默丢数据，必须显式提示） */
+export function outcomeClearHint(stored: string): string {
+  return `该记录原有实验结果「${outcomeLabel(stored)}」；进展为「实验进行中」，保存后结果会被清空（进行中的实验不记结果）。`;
+}
+
+/** 编辑既有记录时：本次已选的结果不会被保存（切换进展后的即时提示） */
+export function outcomeDiscardHint(pending: string): string {
+  return `已选择的实验结果「${outcomeLabel(pending)}」不会被保存——进行中的实验不记结果。`;
+}
+
 /** 进展筛选「全部」哨兵值（shadcn Select 不接受空串 value） */
 export const PROGRESS_FILTER_ALL = '__all__';
 

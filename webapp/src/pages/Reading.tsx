@@ -11,10 +11,12 @@
  * 下一轮接：pdf.js 批注层（高亮/便签/区域截图）、DeepSeek 双语对照翻译、划词提问。
  */
 import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, CheckCircle2, FileText, Languages, Loader2, NotebookPen,
+import { Link, useLocation, useSearchParams } from 'react-router';
+import { CheckCircle2, FileText, Languages, Loader2, NotebookPen,
          Trash2, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 
+import readingIllustration from '@/assets/illustrations/literature-reading.webp';
 import { Badge } from '@/components/ui/badge';
 import { PdfViewer } from '@/components/reading/PdfViewer';
 import { Button } from '@/components/ui/button';
@@ -22,6 +24,8 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
+import { getKnowledge } from '@/components/library/knowledgeApi';
+import { knowledgeHref } from '@/components/library/knowledgeLinks';
 
 const STATES: { key: string; label: string }[] = [
   { key: '', label: '全部' },
@@ -59,10 +63,19 @@ interface Annotation {
 export default Reading;
 
 function Reading() {
+  const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const [state, setState] = useState('');
   const [queue, setQueue] = useState<QueueRow[]>([]);
   const [loading, setLoading] = useState(true);
-  const [paperId, setPaperId] = useState('');
+  const paperId = params.get('paper_id') || '';
+  const requestedFileId = params.get('file_id') || '';
+  const requestedPage = Number(params.get('page'));
+  const initialPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const [loadedPaperId, setLoadedPaperId] = useState('');
+  const [attachmentError, setAttachmentError] = useState('');
+  const [attachmentRetry, setAttachmentRetry] = useState(0);
+  const attachmentLoading = Boolean(paperId && loadedPaperId !== paperId);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [atts, setAtts] = useState<Attachment[]>([]);
   const [annos, setAnnos] = useState<Annotation[]>([]);
@@ -139,7 +152,7 @@ function Reading() {
       if (!r.ok) throw new Error(d.detail || `上传失败（${r.status}）`);
       toast.success(d.duplicate ? '该文件已在阅读清单中' : '已加入阅读清单（尚未入库）');
       await loadInbox();
-      setPaperId('');
+      setParams({});
       setInboxId(d.inbox_id);
       setPlan(null);
       setAtts([]);
@@ -170,13 +183,11 @@ function Reading() {
       toast.success(d.reused_existing
         ? `该 DOI 已在库中，已指向既有文献 #${pid}`
         : `已入库：文献 #${pid}（已挂主文附件）`);
-      setInboxId('');
-      setPaperId(pid);
+      open(pid);
       // 解析（耗 token 的一步）不在这里自动跑：入库后该文献已在阅读器打开，
       // 右栏「提取解析并入库」按钮会显示出来，由用户确认后触发（避免双重扣费）。
       toast.info('下一步：在右栏点「提取解析并入库」完成条目/图片抽取');
       await loadInbox();
-      await open(pid);
       await loadQueue();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '入库失败');
@@ -237,7 +248,7 @@ function Reading() {
   };
 
   const addAnnotation = async () => {
-    if (!paperId || (!selText.trim() && !annoComment.trim())) return;
+    if (!paperId || !canAnnotate || (!selText.trim() && !annoComment.trim())) return;
     try {
       const r = await fetch('/api/library/annotations', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -326,26 +337,39 @@ function Reading() {
 
   useEffect(() => { void loadQueue(); }, [loadQueue]);
 
-  const open = useCallback(async (pid: string) => {
-    setPaperId(pid);
+  function open(pid: string) {
+    setInboxId('');
+    setParams({ paper_id: pid });
+  }
+
+  useEffect(() => {
+    if (!paperId) {
+      setLoadedPaperId('');
+      return;
+    }
+    const controller = new AbortController();
+    const id = encodeURIComponent(paperId);
+    setInboxId('');
+    setLoadedPaperId('');
+    setAttachmentError('');
     setPlan(null);
     setAtts([]);
     setAnnos([]);
-    try {
-      const [p, a, n] = await Promise.all([
-        fetch(`/api/library/reading/plan/${encodeURIComponent(pid)}`).then((r) => r.json()),
-        fetch(`/api/literature/${encodeURIComponent(pid)}/attachments`)
-          .then((r) => (r.ok ? r.json() : { attachments: [] })).catch(() => ({ attachments: [] })),
-        fetch(`/api/library/annotations?paper_id=${encodeURIComponent(pid)}`)
-          .then((r) => (r.ok ? r.json() : { annotations: [] })).catch(() => ({ annotations: [] })),
-      ]);
-      setPlan(p);
-      setAtts((a.attachments ?? []).filter((x: Attachment) => x.file_id));
-      setAnnos(n.annotations ?? []);
-    } catch {
-      toast.error('加载阅读信息失败');
-    }
-  }, []);
+    const { signal } = controller;
+    getKnowledge<Plan>(`/api/library/reading/plan/${id}`, signal)
+      .then((next) => { if (!signal.aborted) setPlan(next); })
+      .catch(() => { if (!signal.aborted) toast.error('加载阅读计划失败'); });
+    getKnowledge<{ annotations: Annotation[] }>(`/api/library/annotations?paper_id=${id}`, signal)
+      .then((next) => { if (!signal.aborted) setAnnos(next.annotations ?? []); })
+      .catch(() => { if (!signal.aborted) toast.error('加载批注失败'); });
+    getKnowledge<{ attachments: Attachment[] }>(`/api/literature/${id}/attachments`, signal)
+      .then((next) => { if (!signal.aborted) setAtts((next.attachments ?? []).filter((item) => item.file_id)); })
+      .catch((error: unknown) => {
+        if (!signal.aborted) setAttachmentError(error instanceof Error ? error.message : '加载附件失败');
+      })
+      .finally(() => { if (!signal.aborted) setLoadedPaperId(paperId); });
+    return () => controller.abort();
+  }, [paperId, attachmentRetry]);
 
   const setReadingState = async (next: string) => {
     if (!paperId) return;
@@ -377,7 +401,27 @@ function Reading() {
     }
   };
 
-  const main = atts.find((a) => a.role === 'main') ?? atts[0];
+  const main = attachmentLoading ? undefined : atts.find((a) => a.role === 'main') ?? atts[0];
+  const viewedFile = requestedFileId ? atts.find((item) => item.file_id === requestedFileId) : main;
+  const canAnnotate = Boolean(main && viewedFile && viewedFile.file_id === main.file_id);
+  const previousKnowledge = location.state?.fromKnowledge;
+  const knowledgeTarget = typeof previousKnowledge === 'string' && /^\/knowledge(?:\?|$)/.test(previousKnowledge)
+    ? previousKnowledge : knowledgeHref({ paperId });
+
+  useEffect(() => {
+    setSelText('');
+    setSelPos(null);
+    setAnnoPage('');
+    setAnnoComment('');
+    setTranslation('');
+    setAnswer('');
+  }, [paperId, requestedFileId, initialPage]);
+
+  function changeAttachment(fileId: string) {
+    const next = new URLSearchParams({ paper_id: paperId });
+    if (fileId) next.set('file_id', fileId);
+    setParams(next, { replace: true, state: location.state });
+  }
 
   return (
     <div className="space-y-3">
@@ -386,7 +430,9 @@ function Reading() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="text-base">文献阅读</CardTitle>
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span>左：清单 · 中：原文 · 右：入库计划与批注</span>
+              {paperId ? <Button variant="ghost" size="sm" asChild>
+                <Link to={knowledgeTarget}>返回文献与知识</Link>
+              </Button> : <span>左：清单 · 中：原文 · 右：入库计划与批注</span>}
               <Button size="sm" variant="outline" className="h-7 px-2 text-xs"
                       onClick={() => toast.info('上传入口将在下一轮接入（当前可从科研知识库添加文献）')}>
                 <Upload className="mr-1 h-3 w-3" />上传 PDF
@@ -426,7 +472,7 @@ function Reading() {
                                         inboxId === it.inbox_id ? 'bg-primary/10' : 'hover:bg-accent/60')}>
                         <button type="button" className="min-w-0 flex-1 truncate text-left"
                                 title={it.filename}
-                                onClick={() => { setInboxId(it.inbox_id); setPaperId('');
+                                onClick={() => { setInboxId(it.inbox_id); setParams({});
                                                  setPlan(null); setAtts([]); setAnnos([]); }}>
                           {it.filename}
                           <span className="ml-1 text-muted-foreground">待入库</span>
@@ -464,7 +510,7 @@ function Reading() {
                   <p className="p-3 text-center text-xs text-muted-foreground">清单为空</p>
                 )}
                 {queue.map((r) => (
-                  <button key={r.paper_id} type="button" onClick={() => void open(r.paper_id)}
+                  <button key={r.paper_id} type="button" onClick={() => open(r.paper_id)}
                           className={cn(
                             'flex w-full flex-col items-start gap-1 border-b border-border/60 px-3 py-2 text-left transition-colors',
                             paperId === r.paper_id ? 'bg-primary/5' : 'hover:bg-accent/50',
@@ -496,7 +542,19 @@ function Reading() {
             </div>
 
             {/* 中：PDF */}
-            <div className="min-w-0 border-r border-border">
+            <div className="flex min-h-0 min-w-0 flex-col border-r border-border">
+              {!inboxId && paperId && !attachmentLoading && atts.length > 0 && (
+                <label className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-sm">
+                  <span className="shrink-0">阅读附件</span>
+                  <select value={viewedFile?.file_id || ''} onChange={(event) => changeAttachment(event.target.value)}
+                          className="min-w-0 flex-1 rounded-md border border-input bg-background px-2 py-1 text-sm">
+                    {!viewedFile && <option value="" disabled>请选择附件</option>}
+                    {atts.map((file) => <option key={file.file_id} value={file.file_id}>
+                      {file.role === 'main' ? '正文' : file.role === 'si' ? '补充资料' : '附件'} · {file.filename}
+                    </option>)}
+                  </select>
+                </label>
+              )}
               {inboxId ? (
                 <PdfViewer src={`/api/library/reading/inbox/${inboxId}/file`}
                            annotations={[]}
@@ -504,25 +562,39 @@ function Reading() {
                              setSelText(t); setAnnoPage(String(p)); setSelPos(pos);
                            }} />
               ) : !paperId ? (
-                <p className="mt-24 text-center text-sm text-muted-foreground">
-                  <BookOpen className="mx-auto mb-2 h-6 w-6" />
+                <p className="mt-16 px-4 text-center text-sm text-muted-foreground sm:mt-20">
+                  <img
+                    src={readingIllustration}
+                    alt=""
+                    width={360}
+                    height={240}
+                    decoding="async"
+                    className="mx-auto mb-3 h-auto w-28 max-w-full sm:w-36"
+                  />
                   从左侧清单选择一篇文献开始阅读
                 </p>
-              ) : !main ? (
+              ) : attachmentLoading ? (
+                <p role="status" className="mt-24 text-center text-sm text-muted-foreground">正在读取论文附件…</p>
+              ) : attachmentError ? (
+                <div role="alert" className="mx-4 mt-16 space-y-3 text-center text-sm text-destructive">
+                  <p>{attachmentError}</p>
+                  <Button variant="outline" size="sm" onClick={() => setAttachmentRetry((value) => value + 1)}>重试</Button>
+                </div>
+              ) : !viewedFile ? (
                 <p className="mt-24 text-center text-sm text-muted-foreground">
-                  该文献暂无 PDF 附件
+                  {requestedFileId ? '未找到链接指定的 PDF 附件' : '该文献暂无 PDF 附件'}
                   <br />
                   <span className="text-xs">
-                    可在「科研知识库 → 添加文献」上传主文与 SI 后再来阅读
+                    {requestedFileId ? '请核对来源记录，或选择本篇已收录的附件。' : '可在「文献与知识」上传正文或补充资料。'}
                   </span>
                 </p>
               ) : (
-                <PdfViewer src={`/api/literature/attachments/${main.file_id}/file`}
-                           annotations={annos}
+                <PdfViewer key={viewedFile.file_id} src={`/api/literature/attachments/${encodeURIComponent(viewedFile.file_id)}/file`}
+                           initialPage={initialPage} annotations={canAnnotate ? annos : []}
                            onSelectText={(t, p, pos) => {
                              setSelText(t); setAnnoPage(String(p)); setSelPos(pos);
                            }}
-                           onCaptureRegion={async (b64, p, pos) => {
+                           onCaptureRegion={canAnnotate ? async (b64, p, pos) => {
                              try {
                                const r = await fetch('/api/library/annotations', {
                                  method: 'POST',
@@ -545,7 +617,7 @@ function Reading() {
                              } catch (e) {
                                toast.error(e instanceof Error ? e.message : '保存截图失败');
                              }
-                           }} />
+                           } : undefined} />
               )}
             </div>
 
@@ -571,7 +643,7 @@ function Reading() {
                     {ingesting ? '入库中…' : '读完入库（建条目 + 挂附件）'}
                   </Button>
                 </div>
-              ) : !plan ? (
+              ) : !plan || attachmentLoading ? (
                 <p className="mt-8 text-center text-xs text-muted-foreground">
                   选择文献后显示解析状态与入库动作
                 </p>
@@ -665,7 +737,9 @@ function Reading() {
                     </div>
                   </div>
 
-                  <div className="rounded-lg border border-border/70 p-2.5">
+                  {!canAnnotate ? <p className="rounded-lg border border-border/70 p-2.5 text-sm text-muted-foreground">
+                    批注存于默认阅读附件。切回默认附件可查看或添加批注。
+                  </p> : <div className="rounded-lg border border-border/70 p-2.5">
                     <p className="flex items-center gap-1 text-xs font-medium">
                       <NotebookPen className="h-3.5 w-3.5" />批注（{annos.length}）
                     </p>
@@ -726,7 +800,7 @@ function Reading() {
                             disabled={annos.length === 0} onClick={() => void exportNote()}>
                       批注导出为笔记
                     </Button>
-                  </div>
+                  </div>}
                 </div>
               )}
             </div>

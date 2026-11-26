@@ -169,6 +169,20 @@ def hybrid_search(conn, query: str, *, mode: str = "hybrid", top_k: int = 10,
         return {"mode": m, "query": q, "degraded": False, "notes": [],
                 "results": [], "total": 0}
 
+    # A visible archive number is a location lookup, including in graph/vector
+    # modes. Do not turn it into a semantic query or start an embedding model.
+    if re.fullmatch(r"(?:文献\s*#?|编号\s*#?|#)?\s*([0-9]+)", q):
+        found = _lib().search_papers(conn, q=q, sort="catalogue_number",
+                                    direction="asc", limit=max(1, int(top_k)))
+        results = [{
+            **{key: row.get(key) for key in ("paper_id", "title", "journal", "year", "doi")},
+            **_lib()._paper_catalogue_fields(row),
+            "sources": ["catalogue"], "ranks": {"catalogue": rank}, "contributions": {},
+        } for rank, row in enumerate(found["papers"], 1)]
+        return {"mode": m, "query": q, "degraded": False,
+                "notes": ["按文献目录编号精确查找，未执行向量或图谱召回。"],
+                "routes": ["catalogue"], "results": results, "total": found["total"]}
+
     rankings: list[list[str]] = []
     weights: list[float] = []
     names: list[str] = []
@@ -197,10 +211,11 @@ def hybrid_search(conn, query: str, *, mode: str = "hybrid", top_k: int = 10,
     results = []
     for e in fused[:max(1, int(top_k))]:
         row = conn.execute(
-            "SELECT title,journal,year,doi FROM items WHERE paper_id=?",
+            "SELECT paper_id,title,journal,year,doi,extra_json FROM items WHERE paper_id=?",
             (e["paper_id"],)).fetchone()
         results.append({
             **e,
+            **(_lib()._paper_catalogue_fields(dict(row)) if row else {}),
             "title": (row["title"] if row else "") or "",
             "journal": (row["journal"] if row else "") or "",
             "year": (row["year"] if row else None),

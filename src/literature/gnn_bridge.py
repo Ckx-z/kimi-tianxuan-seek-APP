@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,24 @@ def _now():
     except ImportError:  # pragma: no cover
         from src.literature import library_db  # type: ignore
     return library_db._now()
+
+
+def _training_readiness(entry: dict) -> dict:
+    """F1 修复：文献到 GNN 的批量通道也必须过训练门禁。
+
+    此前 POST /api/library/gnn/enqueue 只按 film_label==1.0 入队，绕过了
+    literature.knowledge.training_readiness 的 409 门禁。这里在桥接层复算同一套
+    门禁，任何不合规条目都不得进入 GNN 反馈队列。
+    """
+    try:
+        from .knowledge import training_readiness
+    except ImportError:  # pragma: no cover
+        from literature.knowledge import training_readiness  # type: ignore
+    try:
+        return training_readiness(entry, related_entries=None)
+    except Exception as exc:  # pragma: no cover - 门禁异常一律按不合规处理
+        logger.warning("训练门禁计算失败（按不合规处理）: %s", exc)
+        return {"eligible": False, "reasons": ["readiness_error:" + str(exc)]}
 
 
 def collect_candidates(conn, *, collection_id: str | None = None,
@@ -99,6 +118,7 @@ def collect_candidates(conn, *, collection_id: str | None = None,
             continue
         if skip_enqueued and r["entry_id"] in enqueued:
             continue
+        readiness = _training_readiness(payload)
         out.append({
             "entry_id": r["entry_id"], "paper_id": str(r["paper_id"]),
             "ald_smiles": ald, "amine_smiles": amine, "label": label,
@@ -107,6 +127,8 @@ def collect_candidates(conn, *, collection_id: str | None = None,
             "weight": WEIGHT_USER if (r["source"] or "") == "user" else WEIGHT_LLM,
             "confirmed": (r["source"] or "") == "user",
             "already_enqueued": r["entry_id"] in enqueued,
+            "training_eligible": bool(readiness.get("eligible")),
+            "readiness_reasons": list(readiness.get("reasons") or []),
         })
     return out
 
@@ -117,15 +139,22 @@ def enqueue(conn, *, collection_id: str | None = None, tag: str | None = None,
     """批量提交到 GNN 反馈队列（幂等：同一 entry_id 只入队一次）。"""
     cands = collect_candidates(conn, collection_id=collection_id, tag=tag,
                                paper_id=paper_id, limit=limit)
+    # F1：只允许通过训练门禁的条目入队；不合规的单独统计并透出原因。
+    eligible = [c for c in cands if c.get("training_eligible")]
+    blocked = [c for c in cands if not c.get("training_eligible")]
+    blocked_reasons = Counter(
+        reason for c in blocked for reason in (c.get("readiness_reasons") or []))
     if dry_run:
         return {"dry_run": True, "candidates": len(cands),
-                "weights": {"user": sum(1 for c in cands if c["confirmed"]),
-                            "llm": sum(1 for c in cands if not c["confirmed"])},
-                "sample": cands[:5]}
+                "eligible": len(eligible), "blocked": len(blocked),
+                "blocked_reasons": dict(blocked_reasons.most_common()),
+                "weights": {"user": sum(1 for c in eligible if c["confirmed"]),
+                            "llm": sum(1 for c in eligible if not c["confirmed"])},
+                "sample": eligible[:5], "blocked_sample": blocked[:5]}
     fb = _feedback()
     submitted = skipped = failed = 0
     ids: list[str] = []
-    for c in cands:
+    for c in eligible:
         note = f"文献正样本 #{c['paper_id']}（{c['evidence'][:80]}）"
         refs = [f"paper:{c['paper_id']}", f"entry:{c['entry_id']}"]
         if c["doi"]:
@@ -150,7 +179,9 @@ def enqueue(conn, *, collection_id: str | None = None, tag: str | None = None,
         submitted += 1
     conn.commit()
     return {"submitted": submitted, "skipped": skipped, "failed": failed,
-            "feedback_ids": ids, "candidates": len(cands)}
+            "feedback_ids": ids, "candidates": len(eligible),
+            "blocked": len(blocked),
+            "blocked_reasons": dict(blocked_reasons.most_common())}
 
 
 def links_for_paper(conn, paper_id: str) -> list[dict]:

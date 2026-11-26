@@ -69,9 +69,14 @@ def _resolve_paper(paper_id):
 def _cite_suffix(paper: dict) -> str:
     """文献引用后缀：标题 + DOI 链接；DOI 缺失如实说明（人格规则红线）。"""
     title = paper.get("title") or f"paper {paper.get('paper_id')}"
+    policy = paper.get('identity_policy') or {}
+    detail = (f"；版本：{policy.get('publication_status', 'unknown')}，"
+              f"研究分组：{policy.get('work_id')}" if policy else '')
     if paper.get("url"):
-        return f"（文献：{title} {paper['url']}）"
-    return f"（文献：{title}，该文献暂无 DOI）"
+        return f"（文献：{title} {paper['url']}{detail}）"
+    if policy.get('source_url'):
+        return f"（文献：{title}，未登记DOI；资料来源：{policy['source_url']}{detail}）"
+    return f"（文献：{title}，该文献暂无 DOI{detail}）"
 
 
 def _graph_block(question: str) -> str:
@@ -82,6 +87,8 @@ def _graph_block(question: str) -> str:
     gres = query_graphrag.query(question, G=G)
     lines: list[str] = []
     reactions = (gres or {}).get("reactions") or []
+    from src.literature.provenance import is_generated
+    reactions = [hit for hit in reactions if not is_generated(hit.get('data') or {})]
     literatures = (gres or {}).get("literatures") or []
     if reactions:
         lines.append("## 图谱反应节点命中")
@@ -114,6 +121,15 @@ def _graph_block(question: str) -> str:
     return "\n".join(lines)
 
 
+def _knowledge_search_block(question: str) -> tuple[str, dict]:
+    """Retrieve full, event-scoped knowledge separately from legacy indexes."""
+    from src.literature.evidence_search import search_evidence, format_evidence_results
+    result = search_evidence(question)
+    block = (format_evidence_results(result, max_chars=6500)
+             if result.get("results") or result.get("clues") else "")
+    return block, result
+
+
 def query_graphrag_tool(question: str) -> dict:
     """GraphRAG / 本地证据检索。question 为自由文本问题。"""
     question = (question or "").strip()
@@ -124,11 +140,23 @@ def query_graphrag_tool(question: str) -> dict:
     _bootstrap_bridge_path()
     blocks: list[str] = []
     failures: list[str] = []
+    knowledge_result: dict = {}
+
+    try:
+        knowledge, knowledge_result = _knowledge_search_block(question)
+        if knowledge:
+            # Put source-located events before legacy excerpts in the budget.
+            blocks.append(knowledge)
+    except Exception as exc:
+        logger.info("query_graphrag 知识事件检索降级: %s", exc)
+        failures.append(f"科研知识库事件检索失败: {type(exc).__name__}: {exc}")
 
     try:
         local = _local_search_block(question)
         if local and local != "(无匹配)":
-            blocks.append(local)
+            blocks.append("## 历史索引召回线索（未核准配方）\n"
+                          "旧索引、历史标签及截短摘要仅用于找来源；未核对具体实验条件和原文，"
+                          "不得据此判定成膜失败或作为已核准配方。\n" + local)
     except Exception as exc:
         logger.info("query_graphrag 本地召回降级: %s", exc)
         failures.append(f"本地五路召回失败: {type(exc).__name__}: {exc}")
@@ -136,7 +164,9 @@ def query_graphrag_tool(question: str) -> dict:
     try:
         graph = _graph_block(question)
         if graph:
-            blocks.append(graph)
+            blocks.append("## 历史图谱召回线索（未核准实验结果）\n"
+                          "图标签及摘要可能来自旧提取；粉末、凝胶、低晶或未尝试成膜"
+                          "不能直接视为成膜失败，须回读具体事件及原文。\n" + graph)
     except Exception as exc:
         logger.info("query_graphrag 图检索降级: %s", exc)
         failures.append(f"GraphRAG 图检索失败: {type(exc).__name__}: {exc}")
@@ -153,5 +183,13 @@ def query_graphrag_tool(question: str) -> dict:
         text = text[:_MAX_TEXT] + (f"\n\n……（检索结果共 {len(text)} 字已截断；"
                                    "如需完整内容请缩小问题范围或指定文献/记录编号）")
     return {"text": text,
-            "details": {"hits": len(blocks), "failures": failures},
+            "details": {"hits": len(blocks), "failures": failures,
+                        "evidence_events": [{"paper_id": e["paper_id"],
+                                             "experiment_event_id": e["experiment_event_id"],
+                                             "event_namespace": e.get("event_namespace"),
+                                             "review_levels": e.get("review_levels") or [],
+                                             "evidence_ref": e["evidence_ref"],
+                                             "read_url": e["read_url"]}
+                                            for e in knowledge_result.get("results") or []],
+                        "warnings": knowledge_result.get("warnings") or []},
             "is_error": False}

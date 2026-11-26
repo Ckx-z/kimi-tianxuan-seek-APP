@@ -62,6 +62,7 @@ class TreeFilmPredictor:
         self.te_rates: dict | None = None
         # 指纹参数（tree_v5 起存入 pkl，{"kind","radius","n_bits"}；旧 pkl 无此键 → None）
         self.fp_params: dict | None = None
+        self.feature_version = "legacy"
 
     def train(self, df: pd.DataFrame, group_by: str = "aldehyde") -> dict:
         """训练模型，使用留一单体交叉验证。
@@ -147,7 +148,14 @@ class TreeFilmPredictor:
 
     def _featurize(self, df: pd.DataFrame) -> pd.DataFrame:
         """按模型自描述配置生成特征矩阵（列与训练时对齐）。"""
-        X = featurize_dataframe(df, **self.feature_flags)
+        if self.feature_version == "evidence_v1":
+            from features.evidence import featurize_evidence_dataframe
+            X = featurize_evidence_dataframe(df, **{k: v for k, v in self.feature_flags.items()
+                                                    if k in {"use_3d", "n_confs", "seed", "use_conditions"}})
+        elif self.feature_version == "legacy":
+            X = featurize_dataframe(df, **self.feature_flags)
+        else:
+            raise ValueError(f"Unknown feature version: {self.feature_version}")
         # tree_v4 起：pkl 内含 te_rates 时，把单体历史成膜率先验补为特征列
         # （未见过的单体回退全量全局均值；旧 pkl 无 te_rates 则跳过，向后兼容）
         if self.te_rates is not None:
@@ -160,6 +168,10 @@ class TreeFilmPredictor:
             fp_df = featurize_fingerprints(df, **self.fp_params)
             X = pd.concat([X, fp_df], axis=1)
         # reindex 保证列与训练时一致：3D 计算失败的样本/缺失列一律补 0
+        if self.feature_version != "legacy":
+            missing = set(self.feature_cols) - set(X.columns)
+            if missing:
+                raise ValueError(f"Candidate feature schema mismatch: {sorted(missing)}")
         return X.reindex(columns=self.feature_cols).fillna(0)
 
     def predict(self, df: pd.DataFrame) -> pd.Series:
@@ -223,12 +235,16 @@ class TreeFilmPredictor:
         self.feature_cols = data["feature_cols"]
         # 从训练指标恢复特征开关（tree_v2 及更早的 pkl 无此记录，保持默认特征）
         metrics = data.get("metrics") or {}
+        self.feature_version = data.get("feature_version", "legacy")
         self.feature_flags = {
             k: metrics[k]
             for k in ("use_rules", "reduced_rules", "use_interaction",
                       "use_3d", "use_dimer", "n_confs")
             if k in metrics
         }
+        if self.feature_version == "evidence_v1":
+            self.feature_flags["use_conditions"] = bool(metrics.get("use_conditions", False))
+            self.feature_flags["seed"] = int(metrics.get("seed", 42))
         # tree_v4 起 pkl 内含 target encoding 映射表；旧 pkl 无此键 → None
         self.te_rates = data.get("te_rates")
         # tree_v5 起 pkl 内含指纹参数；旧 pkl 无此键 → None

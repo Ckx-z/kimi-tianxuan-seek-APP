@@ -38,6 +38,9 @@ except ImportError:
 
 PROJECT_ROOT = runtime_config.resource_root()
 ENVELOPE_PATH = PROJECT_ROOT / "models" / "feature_envelope.json"
+# 训练集单体频次（v6）。包络是"全体单体"的边际分位数，会把高频主力单体
+# （如 TFPT，训练集出现 14 次）误判为超分布；频次 >= k_familiar 的单体豁免尺寸类判定。
+FAMILIARITY_PATH = PROJECT_ROOT / "models" / "monomer_familiarity_v6.json"
 
 # 等级常量
 LEVEL_NONE = "none"
@@ -192,17 +195,61 @@ def load_envelope(path: str | Path = ENVELOPE_PATH) -> dict | None:
         return json.load(f)
 
 
+_FAMILIARITY_CACHE: dict = {"stamp": None, "data": None}
+
+
+def _canonical_smiles(smiles: str) -> str | None:
+    try:
+        mol = Chem.MolFromSmiles(str(smiles))
+        return Chem.MolToSmiles(mol) if mol is not None else None
+    except Exception:
+        return None
+
+
+def load_familiarity(path: str | Path | None = None) -> dict | None:
+    """加载训练集单体频次表；缺失时返回 None（退化为旧行为，不做豁免）。"""
+    p = Path(path) if path is not None else FAMILIARITY_PATH
+    try:
+        st = p.stat()
+        stamp = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if _FAMILIARITY_CACHE.get("stamp") == stamp:
+        return _FAMILIARITY_CACHE.get("data")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    _FAMILIARITY_CACHE["stamp"] = stamp
+    _FAMILIARITY_CACHE["data"] = data
+    return data
+
+
 def check_feature_drift(ald_smiles: str, amine_smiles: str,
-                        envelope: dict | None = None) -> dict:
+                        envelope: dict | None = None,
+                        familiarity: dict | None = None) -> dict:
     """特征区域漂移检测（c 类）。关键特征超包络比例 > 阈值 → warning。
 
     对应 fold3 诊断（exp_007）：区域漂移大芳香单体是双留出最难折，
     模型对这类样本全线不可信。
+
+    2026-10-17 修复误报：包络是"全体单体"的边际 5%–95% 分位数，训练集内的
+    高频主力单体（TFPT 出现 14 次）也会因尺寸偏大被判超分布。现在按单体现
+    频次表做豁免——某一侧 monomer 在训练集出现 >= k_familiar 次时，该侧的
+    尺寸/骨架特征不参与超包络计数（模型显然见过它，不构成外推）。
     """
     if envelope is None:
         envelope = load_envelope()
     if envelope is None:
         return {"level": LEVEL_NONE, "reasons": [], "details": "no_envelope"}
+    if familiarity is None:
+        familiarity = load_familiarity()
+    counts = (familiarity or {}).get("counts") or {}
+    k_familiar = int((familiarity or {}).get("k_familiar") or 10)
+    ald_count = int((counts.get("ald") or {}).get(_canonical_smiles(ald_smiles) or "", 0))
+    amine_count = int((counts.get("amine") or {}).get(_canonical_smiles(amine_smiles) or "", 0))
+    known = {"ald": ald_count >= k_familiar, "amine": amine_count >= k_familiar}
+    exempted: list[str] = []
 
     # 延迟导入（避免 predictor 包加载时的重依赖）
     import sys
@@ -217,10 +264,16 @@ def check_feature_drift(ald_smiles: str, amine_smiles: str,
     out_features = []
     checked = 0
     for name, env in envelope["features"].items():
+        side = name.split("_", 1)[0]
+        exempt = bool(known.get(side))
+        if exempt:
+            exempted.append(name)
         v = feats.get(name)
         if v is None:
             continue
-        checked += 1
+        checked += 1          # 分母保持 16，豁免项按"在包络内"计，阈值口径不变
+        if exempt:
+            continue
         if v < env["p05"] or v > env["p95"]:
             out_features.append({
                 "feature": name, "value": float(v),
@@ -229,7 +282,10 @@ def check_feature_drift(ald_smiles: str, amine_smiles: str,
     ratio = len(out_features) / checked if checked else 0.0
     details = {"n_checked": checked, "n_out": len(out_features),
                "out_ratio": ratio, "threshold": threshold,
-               "out_features": out_features}
+               "out_features": out_features,
+               "familiar_counts": {"ald": ald_count, "amine": amine_count,
+                                   "k_familiar": k_familiar},
+               "exempted_features": exempted}
     if ratio > threshold:
         names = "、".join(f["feature"] for f in out_features[:4])
         return {
@@ -243,13 +299,15 @@ def check_feature_drift(ald_smiles: str, amine_smiles: str,
 
 
 def check_ood(ald_smiles: str, amine_smiles: str, pool=None,
-              envelope: dict | None = None) -> dict:
+              envelope: dict | None = None,
+              familiarity: dict | None = None) -> dict:
     """OOD 综合检测：四类合并，等级取最高，原因合并（中文）。"""
     checks = {
         "functional_group": check_functional_groups(ald_smiles, amine_smiles),
         "networkability": check_networkability(ald_smiles, amine_smiles),
         "novelty": check_novelty(ald_smiles, amine_smiles, pool),
-        "feature_drift": check_feature_drift(ald_smiles, amine_smiles, envelope),
+        "feature_drift": check_feature_drift(ald_smiles, amine_smiles, envelope,
+                                             familiarity),
     }
     level = LEVEL_NONE
     reasons = []

@@ -40,6 +40,14 @@ export interface LlmSettings {
   model: string;
   api_key_masked: string;
   source: string; // local_settings | env | longcat_seed | ''
+  key_source?: string;
+}
+
+export interface ConnectionDraft {
+  base_url: string;
+  api_key: string;
+  model: string;
+  retain_api_key: boolean;
 }
 
 /** 后端健康（GET /api/health 响应） */
@@ -54,7 +62,7 @@ export interface HealthInfo {
 
 export const fetchLlmSettings = () => request<LlmSettings>('/llm/settings');
 
-export const saveLlmSettings = (body: { base_url: string; api_key: string; model: string }) =>
+export const saveLlmSettings = (body: ConnectionDraft) =>
   request<{ saved: boolean; configured: boolean }>('/llm/settings', {
     method: 'PUT',
     body: JSON.stringify(body),
@@ -83,8 +91,11 @@ export const saveSearchSettings = (body: {
     body: JSON.stringify(body),
   });
 
-export const testLlmConnection = () =>
-  request<{ ok: boolean; message: string }>('/llm/test', { method: 'POST' });
+export const testLlmConnection = (body: ConnectionDraft) =>
+  request<{ ok: boolean; message: string }>('/llm/test', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  }, true);
 
 /** 静默健康检查（不弹 toast，离线时抛 BackendUnavailableError） */
 export const fetchHealth = () => request<HealthInfo>('/health', undefined, true);

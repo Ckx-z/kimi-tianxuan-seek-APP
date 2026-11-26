@@ -204,11 +204,16 @@ def _tool_event_pair(name: str, args: dict, result: dict) -> Iterator[dict]:
     v1.9.6：额外带 `chars`（工具结果完整字数），前端据此提示「已截断」，
     避免用户以为助手真的只拿到那么点内容。
     """
+    from .evidence import from_tool_result
     yield {"type": "tool_call", "name": name, "args": args}
-    yield {"type": "tool_result", "name": name,
-           "summary": registry.summary_of(result),
-           "chars": registry.result_chars(result),
-           "is_error": bool(result.get("is_error"))}
+    event = {"type": "tool_result", "name": name,
+             "summary": registry.summary_of(result),
+             "chars": registry.result_chars(result),
+             "is_error": bool(result.get("is_error"))}
+    sources = from_tool_result(name, result)
+    if sources:
+        event['evidence'] = sources
+    yield event
 
 
 def _confirm_gate(session_id: str, name: str, args: dict) -> dict | None:

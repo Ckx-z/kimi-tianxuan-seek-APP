@@ -7,7 +7,8 @@
  * - 后端未连接时优雅降级提示，不白屏
  */
 import { useCallback, useEffect, useState } from 'react';
-import { Star, ClipboardList, FlaskConical, Download, RefreshCw, FileDown } from 'lucide-react';
+import { Link } from 'react-router';
+import { BookOpen, Star, ClipboardList, FlaskConical, Download, RefreshCw, FileDown } from 'lucide-react';
 import { toast } from 'sonner';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { PageHeader } from '@/components/layout/PageHeader';
@@ -26,10 +27,6 @@ import {
 } from '@/components/mine/api';
 import { FavoritesSection } from '@/components/mine/FavoritesSection';
 import { PlansSection } from '@/components/mine/PlansSection';
-import { LiteratureIntakeSection } from '@/components/mine/LiteratureIntakeSection';
-import { LiteratureKnowledgeSection } from '@/components/mine/LiteratureKnowledgeSection';
-import { LibraryExplorer } from '@/components/library/LibraryExplorer';
-import { GraphInsights } from '@/components/library/GraphInsights';
 
 /** 导出备份：打包四类数据为 JSON Blob 下载 */
 async function exportBackup() {
@@ -66,10 +63,6 @@ export default function Mine() {
   const [records, setRecords] = useState<RecordItem[]>([]);
   const [plans, setPlans] = useState<PlanItem[]>([]);
   const [online, setOnline] = useState<boolean | null>(null);
-  /** v1.9.8 R1：三栏导航壳选中的文献（驱动下方科研知识库卡片） */
-  const [focusPaperId, setFocusPaperId] = useState<string>('');
-  /** v1.9.8 R1-f：录入区默认收起（工具栏「＋添加文献」展开） */
-  const [intakeOpen, setIntakeOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   /** 导出实验记录：勾选的收藏组 id 集合 */
@@ -111,17 +104,22 @@ export default function Mine() {
         subtitle="收藏、方案与实验数据的个人中心"
         accent
         actions={(
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            刷新
-          </Button>
+          <>
+            <Button asChild variant="outline" size="sm">
+              <Link to="/knowledge"><BookOpen className="h-4 w-4" />文献与知识</Link>
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              刷新
+            </Button>
+          </>
         )}
       />
 
       {/* 后端未连接降级提示 */}
       {online === false && (
         <div className="rounded-xl border border-dashed border-gold/50 bg-gold-muted/40 px-5 py-4 text-sm text-muted-foreground">
-          后端未连接：请启动 FastAPI 服务（http://localhost:8000）后点击「刷新」。
+          后端暂未连接。请重试刷新，或在设置中查看系统诊断。
         </div>
       )}
 
@@ -150,42 +148,6 @@ export default function Mine() {
       <section className="space-y-3">
         <h2 className="text-lg font-semibold text-foreground">我的方案库</h2>
         <PlansSection plans={plans} loading={loading} />
-      </section>
-
-      {/* 科研知识库（v1.9.0；v1.9.8 R1 合并：三栏导航壳 + 文献卡片统一为一个模块，图谱并入「关联」） */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-lg font-semibold text-foreground">科研知识库</h2>
-          {/* v1.9.8 R1-f：录入区收进工具栏（默认收起，避免长期占一整块） */}
-          <Button variant={intakeOpen ? 'default' : 'outline'} size="sm"
-                  className="h-8 text-xs"
-                  onClick={() => setIntakeOpen((o) => !o)}>
-            {intakeOpen ? '收起添加文献' : '＋ 添加文献（DOI / 标题 / 上传 PDF+SI）'}
-          </Button>
-        </div>
-        {/* F2：点文献 → **整块切换**到详情视图（不再挤在右栏内滚动） */}
-        {focusPaperId ? (
-          <div className="space-y-2">
-            <Button variant="outline" size="sm" className="h-7 text-xs"
-                    onClick={() => setFocusPaperId('')}>
-              ← 返回文献列表
-            </Button>
-            {/* key 绑定文献编号 → 换文献时**强制重挂载**，杜绝"每篇详情都一样/串了上一篇"的
-                状态复用问题（该组件内部有自己的 paperId/条目/图片/关联状态） */}
-            <LiteratureKnowledgeSection key={focusPaperId}
-                                        focusPaperId={focusPaperId} detailOnly />
-          </div>
-        ) : (
-          <>
-            {/* F0：录入区放在三栏壳上方（展开即可见） */}
-            {intakeOpen && <LiteratureIntakeSection />}
-            <LibraryExplorer compact onSelectPaper={setFocusPaperId} />
-            {/* C2/C4：引用图分析 + 只读图查询 */}
-            <GraphInsights />
-          </>
-        )}
-        {/* F2c：这两行是 R1 时期的遗留（无条件再渲染一次文献录入 + 知识库卡片），
-            正是"两份科研知识库"的来源 —— 现已由上方分支统一承载，删除 */}
       </section>
 
       {/* 导出实验记录：勾选收藏组 → 分组导出 docx */}

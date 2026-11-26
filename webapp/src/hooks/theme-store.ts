@@ -25,7 +25,6 @@ export const SCHEME_LABELS: Record<ColorScheme, string> = {
 
 const SCHEME_KEY = 'cof-scheme';
 const SCHEME_MANUAL_KEY = 'cof-scheme-manual';
-const SCHEME_INDEX_KEY = 'cof-scheme-index';
 const MODE_KEY = 'cof-theme';
 
 interface ThemeState {
@@ -45,22 +44,16 @@ function readMode(): Mode {
 
 function readScheme(): ColorScheme {
   try {
-    const manual = localStorage.getItem(SCHEME_MANUAL_KEY);
-    if (manual === '1') {
+    if (localStorage.getItem(SCHEME_MANUAL_KEY) === '1') {
       const saved = localStorage.getItem(SCHEME_KEY);
       if (saved && (COLOR_SCHEMES as string[]).includes(saved)) {
         return saved as ColorScheme;
       }
     }
-    // 重启轮换：读上次序号 +1；首次运行 → 默认 warm-paper
-    const idxStr = localStorage.getItem(SCHEME_INDEX_KEY);
-    const prev = idxStr ? parseInt(idxStr, 10) : -1;
-    const idx = Number.isFinite(prev) ? (prev + 1) % COLOR_SCHEMES.length : 0;
-    localStorage.setItem(SCHEME_INDEX_KEY, String(idx));
-    return COLOR_SCHEMES[idx];
   } catch {
-    return 'warm-paper';
+    /* localStorage 不可用时使用默认主题 */
   }
+  return 'warm-paper';
 }
 
 /** 单例状态（模块级，StrictMode 双渲染 / 多组件调用都只有一份） */
@@ -110,11 +103,10 @@ export const themeStore = {
   setMode(mode: Mode) {
     setState({ mode });
   },
-  /** 手动选择主题：固定该主题并停止重启轮换 */
+  /** 记住用户显式选择的主题 */
   setScheme(scheme: ColorScheme) {
     try {
       localStorage.setItem(SCHEME_MANUAL_KEY, '1');
-      localStorage.setItem(SCHEME_INDEX_KEY, String(COLOR_SCHEMES.indexOf(scheme)));
     } catch {
       /* ignore */
     }

@@ -56,7 +56,14 @@ _PROMPT = (
     'property|conclusion|dft",\n'
     ' "ald_smiles": "...", "amine_smiles": "...",     // monomer_pair/film_outcome\n'
     ' "stoichiometry": "...", "topology": "...", "synthesis_method": "...",\n'
-    ' "film_label": 1|0.5|0,        // film_outcome：成膜1/边界0.5/不成膜0（负样本也要提！）\n'
+    ' "experiment_event_id": "同一具体尝试及阶段的稳定编号；不同条件或阶段分别编号",\n'
+    ' "experiment_stage": "precursor_synthesis|cof_synthesis|film_fabrication|'
+    'postprocessing|characterization|adsorption_test|unknown",\n'
+    ' "outcome_state": "success|failed|not_attempted|not_reported|uncertain",\n'
+    ' "film_attempted": true|false|null, "film_type": "freestanding|supported|unknown",\n'
+    ' "film_label": 1|0.5|0|null, // 仅有明确成膜尝试及结果证据时使用数字；未知必须null\n'
+    ' "product_form": "原文产物形态，未知留空", "crystallinity": "原文晶型证据，未知留空",\n'
+    ' "claim_type": "reported_fact|author_interpretation|calculated_value|exploration_hypothesis",\n'
     ' "conditions": {"solvent": "...", "temperature": "...", "catalyst": "...",'
     ' "modulator": "...", "time": "...", "atmosphere": "..."},\n'
     ' "technique": "PXRD|FTIR|BET|SEM|TEM|AFM|PL|UVVis|NMR|TGA|XPS|'
@@ -78,17 +85,130 @@ _PROMPT = (
     "PL / UVVis / NMR / TGA / XPS / contact_angle / separation_flux / "
     "separation_selectivity / mechanical / photocatalysis / electrochem / "
     "dft（XRD 写成 PXRD、IR 写成 FTIR、UV-Vis 写成 UVVis）；\n"
-    "4) 同一组实验的 condition/characterization/property 都挂同一 group_id；"
-    "5) 成膜结论必须给出（含不成膜/失败体系）；\n"
+    "4) 同一次具体尝试的 condition/characterization/property 才能挂同一实验事件；"
+    "同一单体配对在不同条件下的成功与失败必须分别保留，不混合配方；"
+    "前驱体/粉末合成、后续成膜、后处理及吸附是不同阶段，不跨阶段继承标签；\n"
+    "5) 严格区分成功、明确失败、未尝试、未报告和不确定。未报告成膜时用not_reported，"
+    "明确未做成膜用not_attempted，证据无法判断用uncertain；这三种状态film_label=null。"
+    "粉末、凝胶、低结晶性、未尝试成膜都不能直接当成成膜失败；只有原文明示在"
+    "具体成膜尝试及观察窗口下失败才给0。分别提取化学反应、结晶性、膜连续性、"
+    "自支撑/基底支撑、机械完整性，不以低结晶性推断不能成膜；\n"
     "6) **SMILES 纪律**：monomer_pair / film_outcome / monomer 必须给出原文"
     "明确出现的 SMILES（monomer 用 monomer_smiles）；原文/图中没有给出结构式时"
     "**不要输出**这些 kind，改输出 condition / characterization / property / "
-    "conclusion 等不依赖 SMILES 的条目。禁止用空字符串占位。\n\n文献片段：\n"
+    "conclusion 等不依赖 SMILES 的条目。禁止用空字符串占位。\n"
+    "7) 所有输出均是待审核提取，review_status=unreviewed、training_eligible=false；"
+    "不得自报人工核准、reviewed_by或reviewed_at。缺少可信PDF页映射时不能编造页码，"
+    "分段编号不是PDF页号。原文给出的表图/样品/章节位置可原样记录为待核验来源。"
+    "未提供信息的字段留空或null，不能强制补出成膜结论。\n\n文献片段：\n"
 )
 
 _RETRY_PROMPT = "格式错误。请严格只输出 JSON 数组（每条对象含 group_id 与 evidence）。"
 
 _SMILES_TOKEN = re.compile(r"[A-Za-z0-9@+\-\[\]()\\/#%=.]{6,}")
+_OUTCOME_STATES = {"success", "failed", "not_attempted", "not_reported", "uncertain"}
+_UNKNOWN_OUTCOMES = {"not_attempted", "not_reported", "uncertain"}
+
+
+def _quarantine_unmapped_pages(out: dict, raw_values: dict) -> bool:
+    """Text-only parsing cannot establish any model-provided PDF page map."""
+    candidates = [dict(value) for value in out.get("candidate_source_locators", [])
+                  if isinstance(value, dict)] if isinstance(out.get("candidate_source_locators"), list) else []
+    page_keys = {"pdf_page", "printed_page", "page", "page_index", "page_number",
+                 "page_start", "page_end"}
+    changed = False
+
+    def clean(locator):
+        nonlocal changed
+        if not isinstance(locator, dict) or not page_keys.intersection(locator):
+            return locator
+        changed = True
+        candidates.append(dict(locator))
+        return {key: value for key, value in locator.items() if key not in page_keys}
+
+    for field in ("source_locator", "source_locators", "field_evidence"):
+        value = out.get(field)
+        original = json.loads(json.dumps(value)) if value is not None else None
+        if field == "source_locator":
+            revised = clean(value)
+        elif field == "source_locators" and isinstance(value, list):
+            revised = [clean(locator) for locator in value]
+        elif field == "field_evidence" and isinstance(value, dict):
+            revised = {key: [clean(locator) for locator in locators]
+                       if isinstance(locators, list) else locators
+                       for key, locators in value.items()}
+        else:
+            revised = value
+        if revised != original:
+            raw_values.setdefault(field, original)
+            out[field] = revised
+    if candidates:
+        out["candidate_source_locators"] = candidates
+    return changed
+
+
+def _unreviewed_entry(item: dict) -> dict:
+    """Treat model/regex output as an extraction proposal, never as approval."""
+    out = dict(item)
+    warnings = []
+    for key in ("status", "reviewer", "reviewer_id", "reviewed_by", "reviewed_at",
+                "reviewed", "confirmed", "human_verified", "approved",
+                "approved_by", "approved_at", "verification_status"):
+        out.pop(key, None)
+    out["review_status"] = "unreviewed"
+    out["training_eligible"] = False
+    if isinstance(out.get("field_review_status"), dict):
+        out["field_review_status"] = {str(key): "unreviewed" for key in out["field_review_status"]}
+    raw_values = dict(out.get("raw_values")) if isinstance(out.get("raw_values"), dict) else {}
+    if _quarantine_unmapped_pages(out, raw_values):
+        warnings.append("纯文本未提供可信页映射：模型自报页码已隔离到candidate_source_locators及raw_values，未作为主定位。")
+    state = str(out.get("outcome_state") or "").strip()
+    explicit_state = state in _OUTCOME_STATES
+    if not explicit_state:
+        state = "uncertain"
+    stage = str(out.get("experiment_stage") or "unknown").strip()
+    form = str(out.get("product_form") or "").strip().lower()
+    no_film_stage = stage in {"precursor_synthesis", "monomer_synthesis", "powder_synthesis"}
+    nonfilm_product = form in {"powder", "gel", "粉末", "凝胶"}
+    attempted = out.get("film_attempted")
+    if attempted is False:
+        state = "not_attempted"
+        explicit_state = True
+    elif no_film_stage or (nonfilm_product and attempted is not True):
+        # A solid or intermediate is not evidence that a film was attempted.
+        if state not in {"not_reported", "not_attempted"}:
+            state = "uncertain"
+        explicit_state = True
+        warnings.append("非成膜阶段或粉末/凝胶观察不能直接作为成膜失败，需核对成膜尝试与对应阶段。")
+    out["outcome_state"] = state
+    if item.get("outcome_state") not in (None, "", state):
+        raw_values.setdefault("outcome_state", item["outcome_state"])
+    if "film_label" in out or out.get("kind") == "film_outcome":
+        raw_label = out.get("film_label")
+        try:
+            label = float(raw_label) if raw_label is not None and not isinstance(raw_label, bool) else None
+        except (TypeError, ValueError):
+            label = None
+        if label not in {0.0, 0.5, 1.0}:
+            label = None
+        if explicit_state and state in _UNKNOWN_OUTCOMES:
+            label = None
+        if label is None and raw_label is not None:
+            raw_values.setdefault("film_label", raw_label)
+            warnings.append("原模型film_label仅保留于raw_values，未将未知/未尝试/非成膜阶段转换为负例。")
+        elif label is not None and not explicit_state:
+            # Keep legacy numeric previews compatible, without reverse-inferring
+            # success/failed or granting eligibility from that old number.
+            warnings.append("旧数字film_label为未核验候选值，不据此推断明确outcome_state。")
+        out["film_label"] = label
+    if raw_values:
+        out["raw_values"] = raw_values
+    if (out.get("source_locator") or out.get("source_locators") or out.get("field_evidence")
+            or out.get("candidate_source_locators")):
+        warnings.append("模型提供的来源定位仍待核验；纯文本解析没有可信PDF页映射，不以chunk_index代替页码。")
+    if warnings:
+        out["extraction_warnings"] = warnings
+    return out
 
 
 # ---------------------------------------------------------------- 设置
@@ -292,9 +412,9 @@ def _scan_smiles_candidates(text: str) -> list[dict]:
     out = []
     for a in alds[:6]:
         for b in amines[:6]:
-            out.append({"group_id": "E1", "kind": "monomer_pair",
+            out.append(_unreviewed_entry({"group_id": "E1", "kind": "monomer_pair",
                         "ald_smiles": a, "amine_smiles": b,
-                        "evidence": "SMILES 正则扫描（需人工核对原文）"})
+                        "evidence": "SMILES 正则扫描（需人工核对原文）"}))
             if len(out) >= _MAX_PAIRS_PREVIEW:
                 return out
     return out
@@ -340,7 +460,7 @@ def parse_text(text: str) -> dict:
                     if len(chunks) > 1 and re.fullmatch(r"[Ee]\d+", gid):
                         item["group_id"] = f"C{idx + 1}-{gid.upper()}"
                     item["chunk_index"] = idx + 1
-                    all_entries.append(item)
+                    all_entries.append(_unreviewed_entry(item))
     if not all_entries:
         info_note = ("；LLM 调用失败或返回为空（请检查模型名/额度）"
                      if failed_chunks else
@@ -354,8 +474,12 @@ def parse_text(text: str) -> dict:
     deduped: list[dict] = []
     for e in all_entries:
         key = (str(e.get("group_id")), str(e.get("kind")),
+               str(e.get("experiment_event_id") or ""),
+               str(e.get("experiment_stage") or ""),
                str(e.get("ald_smiles") or ""), str(e.get("amine_smiles") or ""),
-               str(e.get("technique") or ""), str(e.get("evidence") or "")[:80])
+               str(e.get("technique") or ""), str(e.get("evidence") or ""),
+               str(e.get("outcome_state") or ""), str(e.get("film_label")),
+               json.dumps(e.get("conditions") or {}, ensure_ascii=False, sort_keys=True))
         if key in seen:
             continue
         seen.add(key)

@@ -42,8 +42,12 @@ def _app_root() -> Path:
     return runtime_config.user_app_root()
 
 
-def lit_node_id(paper_id: str, group_id: str) -> str:
-    return f"LIT-{paper_id}-{group_id}"
+def lit_node_id(paper_id: str, group_id: str, experiment_event_id: str = "") -> str:
+    legacy = f"LIT-{paper_id}-{group_id}"
+    if not experiment_event_id:
+        return legacy
+    suffix = hashlib.sha256(str(experiment_event_id).encode("utf-8")).hexdigest()[:16]
+    return f"{legacy}-EV-{suffix}"
 
 
 def paper_node_id(paper_id: str) -> str:
@@ -139,32 +143,46 @@ def _split_components(text: str) -> list[str]:
 
 def _group_attrs(paper_id: str, group_id: str, entries: list[dict]) -> dict:
     """一组条目 → LIT 节点属性（聚合单体对/条件/表征/结论）。"""
-    ald = amine = None
-    film_label = None
-    experiment = ""
-    stoichiometry = topology = method = ""
-    conditions: dict = {}
+    conflicts: list[dict] = []
+
+    def one(field, values, default=""):
+        choices = []
+        for value in values:
+            if value is not None and value != "" and value not in choices:
+                choices.append(value)
+        if len(choices) > 1:
+            conflicts.append({"field": field, "values": choices})
+            return default
+        return choices[0] if choices else default
+
+    ald = one("ald_smiles", [e.get("ald_smiles") for e in entries], None)
+    amine = one("amine_smiles", [e.get("amine_smiles") for e in entries], None)
+    outcomes = [e for e in entries if e.get("kind") == "film_outcome"]
+    film_label = one("film_label", [e.get("film_label") for e in outcomes], None)
+    outcome_state = one("outcome_state", [e.get("outcome_state", "uncertain")
+                                         for e in outcomes], "uncertain")
+    experiment = next((str(e["experiment"]) for e in entries if e.get("experiment")), "")
+    stoichiometry = one("stoichiometry", [e.get("stoichiometry") for e in entries])
+    topology = one("topology", [e.get("topology") for e in entries])
+    method = one("synthesis_method", [e.get("synthesis_method") for e in entries])
+    condition_values: dict[str, list] = {}
     characterizations: list[dict] = []
     properties: list[dict] = []
     dfts: list[dict] = []
     conclusions: list[str] = []
     evidences: list[str] = []
+    evidence_records: list[dict] = []
     for e in entries:
-        experiment = experiment or str(e.get("experiment") or "")
-        evidences.append(str(e.get("evidence") or "")[:200])
-        if e.get("ald_smiles"):
-            ald, amine = e.get("ald_smiles"), e.get("amine_smiles")
-        if e.get("stoichiometry"):
-            stoichiometry = e["stoichiometry"]
-        if e.get("topology"):
-            topology = e["topology"]
-        if e.get("synthesis_method"):
-            method = e["synthesis_method"]
-        if e.get("kind") == "film_outcome":
-            film_label = float(e.get("film_label"))
-        if e.get("kind") == "condition":
+        evidences.append(str(e.get("evidence") or ""))
+        evidence_records.append({k: e.get(k) for k in (
+            "entry_id", "kind", "evidence", "source_file", "source_locator",
+            "source_locators", "field_evidence", "claim_type", "review_status",
+            "candidate_source_locators", "field_review_status", "identity_review_status",
+            "observation", "outcome_definition", "film_type_observed", "film_type_sought",
+            "reviewed_by", "reviewed_at", "revision", "training_eligible")})
+        if e.get("conditions"):
             for k, v in (e.get("conditions") or {}).items():
-                conditions[k] = v
+                condition_values.setdefault(k, []).append(v)
         if e.get("kind") == "characterization":
             characterizations.append({
                 "technique": e.get("technique"),
@@ -187,22 +205,39 @@ def _group_attrs(paper_id: str, group_id: str, entries: list[dict]) -> dict:
             })
         if e.get("kind") == "conclusion" and e.get("conclusion"):
             conclusions.append(e["conclusion"])
+    conditions = {k: one(f"conditions.{k}", values, None)
+                  for k, values in condition_values.items()}
+    conditions = {k: v for k, v in conditions.items() if v is not None}
+    film_type = one("film_type", [e.get("film_type", "unknown") for e in outcomes],
+                    "unknown")
+    # Conflicting identity, recipe, or outcome cannot become a single success/
+    # failure edge. Keep all claims available to retrieval for review instead.
+    if conflicts:
+        outcome_state = "uncertain"
     attrs = {
         "node_type": "reaction",
         "source": "literature",
         "paper_id": paper_id,
         "group_id": group_id,
         "experiment": experiment,
+        "experiment_event_id": entries[0].get("experiment_event_id") or "",
         "stoichiometry": stoichiometry,
         "topology": topology,
         "synthesis_method": method,
         "film_label": film_label,
+        "outcome_state": outcome_state,
+        "film_type": film_type,
+        "ald_smiles": ald,
+        "amine_smiles": amine,
         "conditions": json.dumps(conditions, ensure_ascii=False),
         "characterizations": json.dumps(characterizations, ensure_ascii=False),
         "properties": json.dumps(properties, ensure_ascii=False),
         "dft": json.dumps(dfts, ensure_ascii=False),
         "conclusions": json.dumps(conclusions, ensure_ascii=False),
-        "evidence": "；".join(evidences)[:800],
+        "evidence": "；".join(evidences),
+        "evidence_records": json.dumps(evidence_records, ensure_ascii=False),
+        "entry_ids": [e["entry_id"] for e in entries if e.get("entry_id")],
+        "conflicts": conflicts,
     }
     return attrs, ald, amine, film_label, conditions
 
@@ -236,84 +271,119 @@ def sync_group(paper_id: str, group_id: str,
 
     entries=None 时从 knowledge 库读取该组当前条目。
     """
+    from literature import knowledge
+    persisted = [e for e in knowledge.list_entries(paper_id=paper_id)
+                 if str(e.get("group_id")) == str(group_id)]
     if entries is None:
-        from literature import knowledge
-        entries = [e for e in knowledge.list_entries(paper_id=paper_id)
-                   if str(e.get("group_id")) == str(group_id)]
-    # 文献节点先落地（新文献未解析时也能被检索到；已存在则合并元数据）
-    try:
-        upsert_paper_node(paper_id)
-    except Exception as exc:  # pragma: no cover - 文献节点失败不阻塞组节点
-        logger.warning("文献节点写入失败 paper=%s: %s", paper_id, exc)
-    nid = lit_node_id(paper_id, group_id)
+        entries = persisted
+    elif not entries:
+        entries = persisted
+    elif entries:
+        # API append batches may contain only one new characterization. Always
+        # rebuild from the complete group rather than erasing its prior recipe.
+        merged = {e.get("entry_id") or json.dumps(e, sort_keys=True): e
+                  for e in persisted}
+        for e in entries:
+            merged[e.get("entry_id") or json.dumps(e, sort_keys=True)] = e
+        entries = list(merged.values())
+    from .provenance import is_generated
+    entries = [entry for entry in entries if not is_generated(entry)]
+    # Generated rows must not lose their origin when aggregated into a new
+    # literature reaction node, or create a spurious paper node.
+    if entries:
+        try:
+            upsert_paper_node(paper_id)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("文献节点写入失败 paper=%s: %s", paper_id, exc)
     G = _load_graph()
     changed = False
-    if nid in G:
-        G.remove_node(nid)
-        changed = True
+    legacy_nid = lit_node_id(paper_id, group_id)
+    for nid, attrs in list(G.nodes(data=True)):
+        if nid == legacy_nid or (attrs.get("source") == "literature"
+                and attrs.get("node_type") == "reaction"
+                and str(attrs.get("paper_id")) == str(paper_id)
+                and str(attrs.get("group_id")) == str(group_id)):
+            G.remove_node(nid)
+            changed = True
     if not entries:
         if changed:
             _save_graph(G, _count_lit(G))
         return changed
 
-    attrs, ald, amine, film_label, conditions = _group_attrs(
-        paper_id, group_id, entries)
-    G.add_node(nid, **attrs)
-    edges: list[tuple[str, str, str]] = []
-    for smi, role in ((ald, "aldehyde"), (amine, "amine")):
-        if not smi:
-            continue
-        mid = _md5_id("M", smi)
-        if mid not in G:
-            G.add_node(mid, node_type="monomer", source="literature",
-                       smiles=smi, role=role, best_name="")
-        edges.append((nid, mid,
-                      f"reaction_uses_{role}"))
-    for s in _split_components(str(conditions.get("solvent") or "")):
-        sid = _md5_id("S", s.lower())
-        if sid not in G:
-            G.add_node(sid, node_type="solvent", name=s, source="literature")
-        edges.append((nid, sid, "reaction_uses_solvent"))
-    for c in _split_components(str(conditions.get("catalyst") or "")
-                               + " " + str(conditions.get("modulator") or "")):
-        cid = _md5_id("C", c.lower())
-        if cid not in G:
-            G.add_node(cid, node_type="catalyst", name=c, source="literature")
-        edges.append((nid, cid, "reaction_uses_catalyst"))
-    oid = _OUTCOME_NODE.get(film_label)
-    if oid:
-        if oid not in G:
-            G.add_node(oid, node_type="outcome",
-                       name=str(film_label), source="literature")
-        edges.append((nid, oid, "reaction_produces"))
-    # 组节点 → 文献节点（对齐内置图 reaction_cited_in 方向：reaction → literature）
-    pnode = paper_node_id(paper_id)
-    if pnode in G:
-        edges.append((nid, pnode, "reaction_cited_in"))
-    for u, v, etype in edges:
-        existing = {d.get("edge_type")
-                    for d in G.get_edge_data(u, v, default={}).values()}
-        if etype not in existing:
+    events: dict[str, list[dict]] = {}
+    for entry in entries:
+        events.setdefault(str(entry.get("experiment_event_id") or ""), []).append(entry)
+    for event_id, event_entries in events.items():
+        attrs, ald, amine, film_label, conditions = _group_attrs(
+            paper_id, group_id, event_entries)
+        nid = lit_node_id(paper_id, group_id, event_id)
+        G.add_node(nid, **attrs)
+        edges: list[tuple[str, str, str]] = []
+        for smi, role in ((ald, "aldehyde"), (amine, "amine")):
+            if not smi:
+                continue
+            mid = _md5_id("M", smi)
+            if mid not in G:
+                G.add_node(mid, node_type="monomer", source="literature",
+                           smiles=smi, role=role, best_name="")
+            edges.append((nid, mid, f"reaction_uses_{role}"))
+        for s in _split_components(str(conditions.get("solvent") or "")):
+            sid = _md5_id("S", s.lower())
+            if sid not in G:
+                G.add_node(sid, node_type="solvent", name=s, source="literature")
+            edges.append((nid, sid, "reaction_uses_solvent"))
+        for c in _split_components(str(conditions.get("catalyst") or "")
+                                   + " " + str(conditions.get("modulator") or "")):
+            cid = _md5_id("C", c.lower())
+            if cid not in G:
+                G.add_node(cid, node_type="catalyst", name=c, source="literature")
+            edges.append((nid, cid, "reaction_uses_catalyst"))
+        state = attrs["outcome_state"]
+        oid = (_OUTCOME_NODE.get(film_label) if state == "success" and film_label != 0.0
+               else "O-failed" if state == "failed" and film_label == 0.0 else None)
+        if oid and not attrs["conflicts"]:
+            if oid not in G:
+                G.add_node(oid, node_type="outcome", name=str(film_label), source="literature")
+            edges.append((nid, oid, "reaction_produces"))
+        pnode = paper_node_id(paper_id)
+        if pnode in G:
+            edges.append((nid, pnode, "reaction_cited_in"))
+        for u, v, etype in edges:
             G.add_edge(u, v, edge_type=etype)
     _save_graph(G, _count_lit(G))
     return True
 
 
-def sync_groups(entries: list[dict]) -> int:
-    """批量入库后：按 (paper_id, group_id) 分组同步。返回同步的组数。"""
+def sync_groups_report(entries: list[dict]) -> dict:
+    """Sync full affected groups and report success precisely to the API."""
     groups: dict[tuple[str, str], list[dict]] = {}
     for e in entries:
         key = (str(e.get("paper_id") or ""), str(e.get("group_id") or ""))
         if key[0]:
             groups.setdefault(key, []).append(e)
     n = 0
+    synced_ids: set[str] = set()
+    failed_groups = []
     for (paper_id, group_id), rows in groups.items():
         try:
-            if sync_group(paper_id, group_id, entries=rows):
-                n += 1
+            sync_group(paper_id, group_id, entries=rows)
+            from literature import knowledge
+            current = [e for e in knowledge.list_entries(paper_id=paper_id)
+                       if str(e.get("group_id")) == group_id]
+            synced_ids.update(str(e["entry_id"]) for e in current + rows
+                              if e.get("entry_id"))
+            n += 1
         except Exception as exc:  # 入图失败不阻塞入库
             logger.warning("组 %s/%s 入图失败: %s", paper_id, group_id, exc)
-    return n
+            failed_groups.append({"paper_id": paper_id, "group_id": group_id,
+                                  "error": f"{type(exc).__name__}: {exc}"})
+    return {"synced_entry_ids": sorted(synced_ids), "failed_groups": failed_groups,
+            "group_count": n}
+
+
+def sync_groups(entries: list[dict]) -> int:
+    """Compatibility wrapper returning the number of successfully synced groups."""
+    return sync_groups_report(entries)["group_count"]
 
 
 def _count_lit(G) -> int:

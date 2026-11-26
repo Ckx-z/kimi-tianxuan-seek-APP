@@ -64,13 +64,30 @@ def resolve_paper(paper_id) -> dict | None:
     if entry is None:
         return None
     doi = normalize_doi(entry.get("doi"))
-    return {
+    result = {
         "paper_id": pid,
         "title": str(entry.get("title") or "").strip(),
         "doi": doi,
         "url": f"https://doi.org/{doi}" if doi else None,
         "has_doi": bool(doi),
     }
+    # The archive's continuous numbering is a display/location identifier.
+    # Historical paper_id values remain stable for models, citations and tools.
+    extra = entry.get("extra_json")
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra)
+        except (TypeError, ValueError):
+            extra = {}
+    extra = extra if isinstance(extra, dict) else {}
+    if "catalogue_number" in entry or "catalogue_number" in extra:
+        number = entry.get("catalogue_number", extra.get("catalogue_number"))
+        result["catalogue_number"] = number if type(number) is int and number > 0 else None
+    from .identity_views import policy_summary
+    policy = policy_summary(pid)
+    if policy is not None:
+        result['identity_policy'] = policy
+    return result
 
 
 # ---------------------------------------------------------------- 引用 enrichment（内存视图，不落盘）

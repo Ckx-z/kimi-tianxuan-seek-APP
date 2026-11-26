@@ -1,7 +1,7 @@
 """页⑤转入上下文组装：单体组信息 + 最新迭代建议 + 实验记录摘要。
 
 context 结构（前端契约）：{favorite_id?, ald_smiles?, amine_smiles?,
-suggestion_ids?}。全部数据源只读；任何一路失败降级跳过，绝不让建档失败。
+suggestion_ids?, record_id?}。全部数据源只读；任何一路失败降级跳过，绝不让建档失败。
 """
 
 from __future__ import annotations
@@ -110,15 +110,39 @@ def _suggestions_block(context: dict) -> str:
 
 
 def _records_block(context: dict) -> str:
-    """实验记录摘要：条数 + 结果分布 + 最近若干条的自我总结/失误。"""
+    """指定记录优先，未指定时汇总所选单体组。"""
     fid = str(context.get("favorite_id") or "").strip() or None
-    if fid is None:
+    record_id = str(context.get("record_id") or "").strip()
+    if not fid and not record_id:
         return ""  # 无锚点时不把全局记录塞进上下文（噪声）
     try:
         try:
             from src.records import store as rec_store
         except ImportError:  # pragma: no cover
             from records import store as rec_store  # type: ignore
+        if record_id:
+            selected = rec_store.get_record(record_id)
+            if selected is None or (fid and selected.get("favorite_id") != fid):
+                return "## 已关联的实验记录\n指定记录不可用，请先核对记录编号和所属单体组。"
+            progress = selected.get("progress") or "running"
+            lines = [
+                f"## 已关联的实验记录 {record_id}",
+                f"- 实验编号：{selected.get('experiment_no') or '未填'}",
+                f"- 实验时间：{selected.get('experiment_date') or selected.get('date') or '未填'}",
+                f"- 进展：{progress}",
+            ]
+            if progress != "running":
+                lines.append(f"- 记录结果：{selected.get('outcome') or '未填'}")
+            conditions = selected.get("conditions") or {}
+            if isinstance(conditions, dict):
+                values = [f"{key}={str(value)[:120]}" for key, value in conditions.items() if value not in (None, "")]
+                if values:
+                    lines.append("- 已填条件：" + "；".join(values)[:1500])
+            process = str(selected.get("process_notes") or "").strip()
+            if process:
+                lines.append(f"- 实验过程摘录：{process[:_PROCESS_EXCERPT]}")
+            lines.append(f"- 需要完整记录时，调用 read_experiment_record，record_id={record_id}。")
+            return "\n".join(lines)
         recs = rec_store.list_records(favorite_id=fid)
     except Exception as exc:
         logger.info("context 注入：记录读取降级 %s", exc)

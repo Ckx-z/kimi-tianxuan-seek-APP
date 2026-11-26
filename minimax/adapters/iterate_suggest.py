@@ -314,9 +314,45 @@ def retrieve_failure_corpus(records, app_root: Path, favorite=None):
 
     if not blocks:
         return '', 0
-    text = '## 内部失败处置经验（failure_criteria / failure_playbook 专家语料）\n\n' \
+    text = ('## 内部失败处置经验（failure_criteria / failure_playbook 专家语料）\n'
+            '注意：以下是内部待验证经验，不能当作本次新COF的已证实机制或通用数值标准；'
+            '固定FWHM、BET、覆盖率和升温/酸量处方必须核对适用体系与原文。\n\n') \
            + '\n\n'.join(blocks)
     return text, n_hit
+
+
+def _knowledge_event_evidence(query_text, aldehyde, amine, app_root=None):
+    """Read complete events from the current knowledge store, never initialize it."""
+    root = str(PROJ.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from src.literature.evidence_search import search_evidence, format_evidence_results
+
+    # Exact structures recall literature on either side of an unreported pair.
+    queries = [f"smiles:{m['smiles']}" for m in (aldehyde or {}, amine or {})
+               if m.get('smiles')]
+    if not queries:
+        queries = [query_text]
+    events, clues, warnings = {}, [], []
+    entries_path = (Path(app_root) / 'data' / 'literature' / 'knowledge_entries.jsonl'
+                    if app_root is not None else None)
+    include_unreviewed = bool(re.search(r'未审核|未核准|\bunreviewed\b', query_text, re.I))
+    for query in queries:
+        result = search_evidence(query, top_k=5, include_unreviewed=include_unreviewed,
+                                 entries_path=entries_path)
+        for event in result.get('results') or []:
+            events[event['evidence_ref']] = event
+        clues.extend(result.get('clues') or [])
+        warnings.extend(result.get('warnings') or [])
+    result = {'results': list(events.values())[:5], 'clues': clues[:5],
+              'warnings': list(dict.fromkeys(warnings))}
+    if not result['results'] and not result['clues']:
+        return '', []
+    refs = [{'kind': 'literature', 'ref': e['evidence_ref'],
+             'note': '知识库完整实验事件；原文支持程度仍需审核',
+             'read_url': e['read_url'], 'entry_ids': e['entry_ids']}
+            for e in result['results']]
+    return format_evidence_results(result), refs
 
 
 def retrieve_evidence(query_text: str, aldehyde: dict, amine: dict,
@@ -333,6 +369,24 @@ def retrieve_evidence(query_text: str, aldehyde: dict, amine: dict,
     lit_refs = []
     graph_ref_ids = []  # 图检索命中的反应/文献节点 ID（纳入引用白名单）
 
+    # This route is independent: legacy embedding/graph failures must not hide
+    # current knowledge entries or their complete experimental protocols.
+    try:
+        block, event_refs = _knowledge_event_evidence(query_text, aldehyde, amine, app_root)
+        if block:
+            evidence_blocks.append(block)
+        lit_refs.extend(event_refs)
+        from src.literature.evidence_search import search_review_candidates,format_evidence_results
+        review_root = Path(app_root)/'data/literature/review_batches' if app_root else None
+        pilot = search_review_candidates(query_text,review_root=review_root,top_k=2)
+        if pilot['results']:
+            evidence_blocks.append('## 文献待核候选（仅供探索方案，不是已验证配方）\n'+format_evidence_results(pilot,max_chars=10000))
+            lit_refs.extend({'kind':'literature','ref':e['evidence_ref'],'read_url':e['read_url'],
+                             'note':'首批待核候选，必须标明探索假设，不是人工核准实验。'} for e in pilot['results'])
+    except Exception as exc:
+        print(f'[iterate_suggest] 科研知识库事件检索失败（降级继续）: {exc}',
+              file=sys.stderr)
+
     # 1. 本地 PDF / 反馈库 / embedding 检索（五路召回）
     try:
         import search_local_pdfs
@@ -344,7 +398,11 @@ def retrieve_evidence(query_text: str, aldehyde: dict, amine: dict,
             'max_pdf_results': 5,
             'top_k_embedding': 5,
         })
-        evidence_blocks.append(search_local_pdfs.format_results_for_prompt(results))
+        evidence_blocks.append(
+            '## 历史索引召回线索（不等于核准配方）\n'
+            '旧索引/历史标签/截短摘要仅用于找来源，未核对具体实验条件及原文时，'
+            '不得据此判成膜失败或引用为已核准配方。\n'
+            + search_local_pdfs.format_results_for_prompt(results))
         # 五路召回各自命中数日志
         print('[iterate_suggest] 五路召回命中: '
               f'feedback={len(results.get("feedback_matches") or [])} '
@@ -418,7 +476,13 @@ def retrieve_evidence(query_text: str, aldehyde: dict, amine: dict,
                   f'literatures={len(gres.get("literatures") or [])}',
                   file=sys.stderr)
 
-        lines = ['## GraphRAG 图检索']
+        from src.literature.provenance import is_generated
+        # v2 strategies can bypass the basic query's reaction iterator.
+        gres['reactions'] = [hit for hit in (gres.get('reactions') or [])
+                             if not is_generated(hit.get('data') or {})]
+        lines = ['## GraphRAG 图检索',
+                 '来源等级：历史图谱标签和摘要仅作召回线索；粉末、凝胶、低晶或未尝试成膜'
+                 '不能直接视为膜失败。必须回读具体实验事件与原文后判断。']
         for h in (gres.get('reactions') or [])[:5]:
             d = h['data']
             graph_ref_ids.append(str(h['id']))
@@ -450,7 +514,7 @@ def retrieve_evidence(query_text: str, aldehyde: dict, amine: dict,
                 f"{str(d.get('innovation',''))[:120]}")
             lit_refs.append({'kind': 'literature', 'ref': str(h['id']),
                              'note': f"GraphRAG 文献节点 {d.get('journal','')}"})
-        if len(lines) > 1:
+        if len(lines) > 2:
             evidence_blocks.append('\n'.join(lines))
 
         # 2a. 社区摘要（v2 global 路由产物，模板摘要非 LLM）
@@ -689,6 +753,10 @@ def build_messages(question, aldehyde, amine, records, evidence_text, rejected,
     sys_prompt = (
         '你是 COF（共价有机框架）成膜实验的迭代顾问。'
         '基于用户的历史实验记录与检索到的文献证据，给出下一步可操作的实验建议。'
+        '必须区分原文已报道事实、作者解释、计算值和探索假设。'
+        '真实引用ID只证明出处存在，不证明出处支持该改动；请说明支持的原句和适用边界。'
+        '内部失败手册是待验证经验，禁止把其中固定数值、机理猜测或处方作为新COF通用事实。'
+        '无直接证据时明确标注待探索假设；agent_checked不是人工核准。'
         f'最多给 {max_n} 条最有价值的建议，宁缺毋滥。'
         '只输出一个严格 JSON 数组，不要输出任何其他文字、不要 markdown 代码块。'
         '数组元素格式: '
@@ -848,7 +916,13 @@ def _correct_lit_ref(ref: str, whitelist):
     for cand in whitelist:
         if ref_norm == re.sub(r'\s+', '', cand).lower():
             return cand
+    if ref_norm.startswith('kb:'):
+        # An event ID identifies one specific protocol; a prefix must never
+        # select an arbitrary event from the same paper.
+        return None
     for cand in whitelist:
+        if str(cand).lower().startswith('kb:'):
+            continue
         cand_norm = re.sub(r'\s+', '', cand).lower()
         if len(ref_norm) >= 6 and (ref_norm in cand_norm or cand_norm in ref_norm):
             return cand
@@ -898,6 +972,9 @@ def normalize_evidence(item: dict, records, lit_refs, graph_ref_ids=None,
                     # 匹配不上：整条剔除，记录原文，不让编造引用静默通过
                     unverified.append({'kind': kind, 'ref': ref, 'note': note})
                     continue
+            else:
+                unverified.append({'kind': kind, 'ref': ref, 'note': note})
+                continue
         elif kind == 'literature':
             if lit_whitelist:
                 if ref in lit_whitelist:
@@ -915,6 +992,12 @@ def normalize_evidence(item: dict, records, lit_refs, graph_ref_ids=None,
             else:
                 unverified.append({'kind': kind, 'ref': ref, 'note': note})
                 continue
+        elif kind == 'prediction':
+            known = {str(r.get('prediction_id')) for r in records if r.get('prediction_id')}
+            if ref not in known:
+                unverified.append({'kind': kind, 'ref': ref, 'note': note})
+                continue
+            n_valid += 1
         elif kind == 'dft_data':
             if dft_ref:
                 # DFT 引用合法：ref 归一为注入时给出的标记，计为有效证据
@@ -927,12 +1010,8 @@ def normalize_evidence(item: dict, records, lit_refs, graph_ref_ids=None,
                 unverified.append({'kind': kind, 'ref': ref, 'note': note})
                 continue
         refs.append({'kind': kind, 'ref': ref, 'note': note})
-    if not refs:
-        # 兜底：引用相关实验记录 + 检索文献（均为白名单内真实 ID）
-        refs = [{'kind': 'experiment_record', 'ref': r.get('record_id', ''),
-                 'note': '相关历史实验记录'} for r in records[:2]]
-        refs.extend(lit_refs[:2])
-        n_valid = len(refs)
+    # An absent citation must remain absent. Automatically attaching unrelated
+    # real IDs disguises a hypothesis as evidence-supported advice.
     return refs, unverified, n_valid
 
 
@@ -957,7 +1036,22 @@ def normalize_confidence(item: dict, n_valid: int):
         # 0 条有效证据：强制降为 low 并标注
         level = 'low'
         reason = (reason + '（无白名单内有效证据，置信度强制降为 low）').strip()
+    elif level == 'high':
+        level = 'medium'
+        reason = (reason + '（仅核验引用存在，科学支持尚未审核，不标记为high）').strip()
     return {'level': level, 'reason': reason}
+
+
+def evidence_support_summary(refs, n_valid):
+    """Reference existence and scientific support are different assertions."""
+    return {
+        'reference_existence_checked': bool(n_valid),
+        'reference_count': len(refs),
+        'scientific_support': 'unassessed',
+        'requires_human_review': True,
+        'warnings': (["引用存在不等于原文支持具体改动；请逐项核对原句、条件和适用范围。"]
+                     if n_valid else ["未提供可核验引用；建议只能作为待探索假设。"]),
+    }
 
 
 def next_sug_ids(sug_dir: Path, n: int):
@@ -1031,6 +1125,8 @@ def write_suggestions(sug_dir: Path, items, fav_id, records, lit_refs, rejected,
             item, records, lit_refs, graph_ref_ids, dft_ref=dft_ref)
         # 置信度自评 + 规则校验（0 条有效证据强制 low）
         payload['confidence'] = normalize_confidence(item, n_valid)
+        payload['evidence_support'] = evidence_support_summary(refs, n_valid)
+        payload['warnings'] = list(payload['evidence_support']['warnings'])
         if unverified:
             # 匹配不上白名单的引用：整条剔除并记录原文，便于人工复核
             payload['unverified_refs'] = unverified
@@ -1071,7 +1167,12 @@ def write_fallback_suggestion(sug_dir: Path, fav_id, question, evidence_text,
                  'note': '相关历史实验记录'} for r in records[:3])
     payload = {
         'title': f'LLM 暂不可用，以下为针对「{question[:30]}」检索到的原始证据',
-        'detail': f'（降级建议，生成原因: {reason}）\n\n{evidence_text[:3000]}',
+        'detail': f'（降级建议，生成原因: {reason}）\n\n{evidence_text[:3000]}'
+                  + ('\n【证据过长已截断，请按事件ID回读全文。】'
+                     if len(evidence_text) > 3000 else ''),
+        'confidence': {'level': 'low', 'reason': '仅返回检索线索，未生成或核准实验改动。'},
+        'evidence_support': evidence_support_summary(refs, len(refs)),
+        'warnings': ['仅返回检索线索，引用相关性及科学支持尚未审核。'],
     }
     if not fav_id:
         payload = _inject_monomers(payload, aldehyde, amine)
@@ -1086,8 +1187,7 @@ def write_fallback_suggestion(sug_dir: Path, fav_id, question, evidence_text,
         'batch': batch,
         'type': 'literature',
         'payload': payload,
-        'evidence_refs': refs or [{'kind': 'literature', 'ref': '',
-                                   'note': '本次检索无匹配证据'}],
+        'evidence_refs': refs,
         'created_at': now_iso(),
         'status': 'new',
     }

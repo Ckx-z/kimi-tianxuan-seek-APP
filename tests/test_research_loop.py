@@ -207,3 +207,51 @@ def test_run_research_critic_gap_backfills(monkeypatch, isolate_reports):
     assert any(e["type"] == "critic_note" for e in events)
     assert ("academic_search", {"query": "COF 2025 review"}) in calls
     assert events[-1]["type"] == "done"
+
+
+def test_local_research_backfill_streams_and_saves_verified_report(monkeypatch, isolate_reports):
+    monkeypatch.setattr(llm_bridge, "chat_text", _Queue([
+        json.dumps({"steps": [{"title": "文献", "query": "COF", "note": ""}]}),
+        json.dumps({"tool": "academic_search", "args": {"query": "COF"}}),
+        json.dumps({"done": "证据不足"}),
+        json.dumps({"ok": False, "gaps": [{"step_index": 1, "query": "COF"}]}),
+        "# 草稿\n链接 https://unknown.test/paper 未核实。",
+        "# 修订稿\n使用本地文献原文。",
+    ]))
+    monkeypatch.setattr(research, "available_research_tools", lambda: set(research.RESEARCH_TOOLS))
+    calls = []
+
+    def execute(name, args):
+        calls.append(name)
+        return {"text": "文献 884 原文第 7 页", "is_error": False, "details": {"results": [{
+            "paper_id": "884", "file_id": "pdf_test", "pdf_page": 7,
+            "role": "si", "filename": "Supplement.pdf", "source_path": "private/path",
+        }]}}
+
+    monkeypatch.setattr(research.registry, "execute", execute)
+    events = list(research.run_research("核对文献条件", local_only=True))
+    assert calls == ["search_literature_fulltext"]
+    source = next(e["evidence"][0] for e in events if e.get("evidence"))
+    assert source == {"kind": "pdf_page", "paper_id": "884", "file_id": "pdf_test",
+                      "pdf_page": 7, "role": "si", "filename": "Supplement.pdf",
+                      "review_levels": ["unreviewed"]}
+    report_event = next(e for e in events if e["type"] == "report")
+    report = research.load_report(report_event["report_id"])
+    assert report["local_only"] and not report["allow_web"]
+    assert report["evidence"] == [source]
+    assert report["markdown"] == "".join(e["text"] for e in events if e["type"] == "token")
+    assert report["markdown"].startswith("# 修订稿")
+    assert "unknown.test" not in report["markdown"]
+
+
+def test_chat_and_research_share_experiment_navigation_coordinates():
+    from src.assistant.loop import _tool_event_pair
+
+    result = {"text": "命中历史组", "details": {"results": [{
+        "paper_id": "884", "experiment_event_id": "AMCOF-5", "event_namespace": "legacy",
+        "review_levels": ["human_verified"],
+    }]}}
+    events = list(_tool_event_pair("search_literature_experiments", {"query": "AMCOF-5"}, result))
+    assert events[-1]["evidence"] == [{"kind": "experiment", "paper_id": "884",
+                                        "event_id": "AMCOF-5", "event_namespace": "legacy",
+                                        "clue": False, "review_levels": ["human_verified"]}]

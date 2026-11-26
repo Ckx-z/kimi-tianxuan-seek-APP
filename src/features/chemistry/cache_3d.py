@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -32,24 +33,60 @@ DEFAULT_DIMER_CACHE = DEFAULT_CACHE_DIR / "dimer_3d.joblib"
 # 二聚体构象生成超时（秒）；部分含硫/大环分子可能极慢
 DEFAULT_DIMER_TIMEOUT = 15
 
+# 同一文件只反序列化一次；外部替换/修改后由 stat 标记自动失效。
+# 锁覆盖同一文件的读-计算-写，避免并行缺失项互相覆盖或写出半个字典。
+_MEMORY_CACHE: dict[Path, tuple[tuple | None, dict]] = {}
+_FILE_LOCKS: dict[Path, threading.RLock] = {}
+_LOCKS_LOCK = threading.Lock()
+
+
+def _cache_lock(path: Path):
+    path = path.resolve()
+    with _LOCKS_LOCK:
+        return _FILE_LOCKS.setdefault(path, threading.RLock())
+
+
+def _file_token(path: Path) -> tuple | None:
+    try:
+        stat = path.stat()
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+    except FileNotFoundError:
+        return None
+
 
 def _load_cache(path: Path) -> dict:
     """安全加载缓存文件。"""
-    if path.exists():
-        try:
-            return joblib.load(path)
-        except Exception:
-            return {}
-    return {}
+    path = path.resolve()
+    with _cache_lock(path):
+        token = _file_token(path)
+        prior = _MEMORY_CACHE.get(path)
+        if prior is not None and prior[0] == token:
+            return prior[1]
+        cache = {}
+        if token is not None:
+            try:
+                loaded = joblib.load(path)
+                cache = loaded if isinstance(loaded, dict) else {}
+            except Exception:
+                pass
+        _MEMORY_CACHE[path] = (token, cache)
+        return cache
 
 
 def _save_cache(path: Path, cache: dict) -> None:
     """安全保存缓存文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # 先写入临时文件再重命名，防止中断导致缓存损坏
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    joblib.dump(cache, tmp_path)
-    tmp_path.replace(path)
+    path = path.resolve()
+    with _cache_lock(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # 先写入临时文件再重命名，防止中断导致缓存损坏
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        try:
+            joblib.dump(cache, tmp_path)
+            tmp_path.replace(path)
+        except Exception:
+            _MEMORY_CACHE.pop(path, None)
+            raise
+        _MEMORY_CACHE[path] = (_file_token(path), cache)
 
 
 def get_monomer_3d(smiles: str,
@@ -73,15 +110,15 @@ def get_monomer_3d(smiles: str,
     if cache_path is None:
         cache_path = DEFAULT_MONOMER_CACHE
 
-    cache = _load_cache(cache_path)
-    if smiles in cache:
-        return cache[smiles]
-
-    desc = compute_3d_descriptors(smiles, n_confs=n_confs, seed=seed)
-    if desc is not None:
-        cache[smiles] = desc
-        _save_cache(cache_path, cache)
-    return desc
+    with _cache_lock(cache_path):
+        cache = _load_cache(cache_path)
+        if smiles in cache:
+            return cache[smiles]
+        desc = compute_3d_descriptors(smiles, n_confs=n_confs, seed=seed)
+        if desc is not None:
+            cache[smiles] = desc
+            _save_cache(cache_path, cache)
+        return desc
 
 
 def _compute_dimer_worker(ald_smiles: str,
@@ -151,18 +188,18 @@ def get_dimer_3d(ald_smiles: str,
     if cache_path is None:
         cache_path = DEFAULT_DIMER_CACHE
 
-    cache = _load_cache(cache_path)
-    key = (ald_smiles, amine_smiles)
-    if key in cache:
-        return cache[key]
-
-    desc = _compute_dimer_with_timeout(
-        ald_smiles, amine_smiles, n_confs=n_confs, seed=seed, timeout=timeout
-    )
-    if desc is not None:
-        cache[key] = desc
-        _save_cache(cache_path, cache)
-    return desc
+    with _cache_lock(cache_path):
+        cache = _load_cache(cache_path)
+        key = (ald_smiles, amine_smiles)
+        if key in cache:
+            return cache[key]
+        desc = _compute_dimer_with_timeout(
+            ald_smiles, amine_smiles, n_confs=n_confs, seed=seed, timeout=timeout
+        )
+        if desc is not None:
+            cache[key] = desc
+            _save_cache(cache_path, cache)
+        return desc
 
 
 def clear_3d_cache(cache_dir: Optional[Path] = None) -> None:

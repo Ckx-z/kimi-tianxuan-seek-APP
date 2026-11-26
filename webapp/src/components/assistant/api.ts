@@ -39,11 +39,21 @@ export interface AssistantSessionMeta {
 }
 
 /** SSE / 历史消息中的工具事件 */
+export type AssistantEvidence = {
+  paper_id: string;
+  review_levels: string[];
+} & (
+  | { kind: 'pdf_page'; file_id: string; pdf_page: number; role: string; filename: string }
+  | { kind: 'experiment'; event_id: string; event_namespace: string; clue: boolean }
+);
+
 export interface ToolEvent {
   type: 'tool_call' | 'tool_result' | 'tool_confirm' | 'critic_note' | 'research_report';
   name?: string;
   args?: Record<string, unknown>;
   summary?: string;
+  /** 可回读的本地文献页或独立实验坐标。 */
+  evidence?: AssistantEvidence[];
   /** tool_result：工具结果完整字数（v1.9.6，用于提示「已截断」） */
   chars?: number;
   is_error?: boolean;
@@ -96,6 +106,7 @@ export interface AssistantSession {
 /** 会话创建上下文（方案迭代页转入时携带） */
 export interface AssistantContext {
   favorite_id?: string;
+  record_id?: string;
   ald_smiles?: string;
   amine_smiles?: string;
   suggestion_ids?: string[];
@@ -114,6 +125,45 @@ export interface DailyBriefRecordItem {
   self_summary?: string;
 }
 
+/** 日报分段明细条目（v2.2.0.1：按实验进展分段后的单条记录） */
+export interface DailyBriefProgressItem {
+  record_id: string;
+  experiment_no?: string;
+  monomers: string;
+  /** 结果：**只有 finished / xrd_done 段才有**；进行中段整体缺省（进行中不记结果） */
+  outcome?: string;
+  outcome_zh?: string;
+  self_summary?: string;
+  status?: string;
+  progress?: string;
+  progress_zh?: string;
+  /** created=当日新建 | updated=当日更新 */
+  change?: 'created' | 'updated';
+  /** 该条目进入本次日报的日期（新建/更新日期） */
+  change_date?: string;
+  experiment_date?: string;
+  date?: string;
+  date_source?: string;
+  /** 已做步骤（时间线最后一条）；无时间线时字段缺省 */
+  last_step?: { time_label?: string; description?: string; text?: string };
+  attachment_count?: number;
+}
+
+/** 日报中的一段实验进展（实验进行中 / 实验结束 / XRD 已完成） */
+export interface DailyBriefProgressSegment {
+  progress?: string;
+  label?: string;
+  count?: number;
+  created_count?: number;
+  updated_count?: number;
+  items?: DailyBriefProgressItem[];
+}
+
+/** 按实验进展分段的结果（v2.2.0.1 增量字段；老后端不返回） */
+export type DailyBriefByProgress = Partial<
+  Record<'running' | 'finished' | 'xrd_done', DailyBriefProgressSegment>
+>;
+
 /** GET /daily-brief 响应契约 */
 export interface DailyBrief {
   date: string;
@@ -130,6 +180,12 @@ export interface DailyBrief {
   literature: { paper_id: string | number | null; title: string }[];
   /** ming 人格点评；LLM 未配置或生成失败时为 null */
   commentary: string | null;
+  /**
+   * v2.2.0.1：当日实验记录按进展分三段（running / finished / xrd_done）。
+   * 进行中段的明细不含任何结果字段。老后端 / 旧数据缺该字段（或三段皆空）时，
+   * 卡片回退到 records_created 的既有渲染。
+   */
+  records_by_progress?: DailyBriefByProgress | null;
 }
 
 /** GET /nudges 的单条提醒（v1.6.0 P2 起分两类） */
@@ -189,6 +245,7 @@ export interface ResearchReportDetail {
   created_at: string;
   markdown: string;
   refs: ResearchReportRef[];
+  evidence?: AssistantEvidence[];
   allow_web?: boolean;
   kind?: 'session' | 'question';
   session_id?: string | null;
@@ -204,7 +261,7 @@ export function researchDocxUrl(reportId: string): string {
 export type AssistantSseEvent =
   | { type: 'token'; text: string }
   | { type: 'tool_call'; name: string; args?: Record<string, unknown> }
-  | { type: 'tool_result'; name: string; summary?: string; chars?: number; is_error?: boolean; cancelled?: boolean }
+  | { type: 'tool_result'; name: string; summary?: string; chars?: number; is_error?: boolean; cancelled?: boolean; evidence?: AssistantEvidence[] }
   | {
       type: 'tool_confirm';
       confirm_token: string;
@@ -435,6 +492,7 @@ export const assistantApi = {
   async researchStream(body: {
     question: string;
     allow_web?: boolean;
+    local_only?: boolean;
     /** v1.7.0：关联会话（报告计入该会话综合报告） */
     session_id?: string;
     /** v1.9.3（问题 4.2）：附件 upload_id 列表（≤3；文档文本作为研究证据） */

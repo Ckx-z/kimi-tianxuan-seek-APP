@@ -198,7 +198,7 @@ export default function Diary() {
     <div className="space-y-5">
       <PageHeader
         title="科研日记"
-        subtitle="按天记录实验思路与复盘，支持 Markdown 与 @ 实验记录；科研助手也能读到这些日记"
+        subtitle="记录实验思路和复盘，用 @ 关联实验记录。"
         actions={
           <Button
             onClick={() => {
@@ -224,8 +224,9 @@ export default function Diary() {
           <Input
             value={keywordInput}
             onChange={(e) => setKeywordInput(e.target.value)}
-            placeholder="搜索标题 / 正文 / 关联记录（回车）"
-            className="w-72 pl-8"
+            aria-label="搜索科研日记"
+            placeholder="搜索标题、正文或关联记录"
+            className="w-72 max-w-full pl-8"
           />
         </div>
         <Button type="submit" variant="outline" size="sm">

@@ -157,6 +157,7 @@ export default function Iterate() {
       | { aldehyde?: { smiles?: string }; amine?: { smiles?: string } }
       | undefined;
     const latestIds = batches[0]?.items.map((s) => s.suggestion_id) ?? [];
+    const selectedRecord = records.find((record) => record.record_id === recordId);
     navigate('/assistant', {
       state: {
         assistantContext: {
@@ -164,8 +165,11 @@ export default function Iterate() {
           ald_smiles: fav?.aldehyde?.smiles,
           amine_smiles: fav?.amine?.smiles,
           suggestion_ids: latestIds,
+          record_id: selectedRecord?.record_id,
         },
-        openingMessage: '我想深入讨论这组单体的迭代建议',
+        openingMessage: selectedRecord
+          ? `请结合实验记录 ${selectedRecord.experiment_no || selectedRecord.record_id}（${selectedRecord.record_id}），讨论这组单体的迭代建议。`
+          : '我想深入讨论这组单体的迭代建议',
       },
     });
   };
@@ -174,7 +178,7 @@ export default function Iterate() {
     <div className="space-y-7">
       <PageHeader
         title="方案迭代"
-        subtitle="基于历史实验数据与文献图谱，迭代生成下一批实验方案建议"
+        subtitle="根据实验记录和文献证据，讨论下一轮条件。"
       />
 
       {/* ① 顶部提问区 */}
@@ -195,13 +199,13 @@ export default function Iterate() {
               </Select>
             </div>
             <div className="space-y-1.5">
-              <Label>锚定实验记录（可选）</Label>
+              <Label>关联实验记录（可选）</Label>
               <Select value={recordId} onValueChange={setRecordId} disabled={!favId}>
                 <SelectTrigger>
-                  <SelectValue placeholder="全部记录（不锚定）" />
+                  <SelectValue placeholder="该单体组的全部记录" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value={NO_ANCHOR}>全部记录（不锚定）</SelectItem>
+                  <SelectItem value={NO_ANCHOR}>该单体组的全部记录</SelectItem>
                   {records.map((r) => (
                     <SelectItem key={r.record_id} value={r.record_id}>{recordLabel(r)}</SelectItem>
                   ))}
@@ -252,7 +256,7 @@ export default function Iterate() {
       {/* 后端降级提示（不白屏） */}
       {!loadingLists && listError && (
         <div className="rounded-xl border border-dashed border-gold/50 bg-gold-muted p-6 text-center text-sm text-gold-foreground">
-          后端未连接，建议列表暂不可用。请确认 FastAPI 服务已启动（http://localhost:8000）后刷新页面。
+          后端暂未连接，建议列表不可用。请重新打开页面重试。
         </div>
       )}
 

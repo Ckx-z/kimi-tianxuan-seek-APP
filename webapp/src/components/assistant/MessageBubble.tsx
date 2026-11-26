@@ -1,6 +1,6 @@
 /**
  * 对话气泡：用户右对齐紫金实底，助手左对齐卡片 + Markdown 渲染。
- * 助手消息中的工具事件以可折叠卡片穿插展示。
+ * 助手消息先呈现正文和证据，工具过程可按需展开。
  * Markdown 渲染件（含外链安全打开）统一来自 `@/lib/markdown`（v1.9.3）。
  */
 import ReactMarkdown from 'react-markdown';
@@ -8,6 +8,7 @@ import remarkGfm from 'remark-gfm';
 import { Bot, FileText, Image as ImageIcon, User } from 'lucide-react';
 import { ToolEventCard, type ConfirmDecision } from './ToolEventCard';
 import type { AssistantAttachmentMeta, ToolEvent } from './api';
+import { EvidenceLinks } from './EvidenceLinks';
 import { mdComponents, normalizeMarkdownLinks } from '@/lib/markdown';
 
 export interface ChatMessageView {
@@ -76,40 +77,44 @@ export function MessageBubble({
   }
 
   const events = message.toolEvents ?? [];
+  const routine = events.filter((event) => event.type !== 'tool_confirm' && event.type !== 'research_report');
   return (
     <div className="flex justify-start gap-2.5">
       <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full gradient-royal text-white">
         <Bot className="h-3.5 w-3.5" />
       </div>
-      <div className="max-w-[85%] space-y-2">
-        {/* 工具事件卡片（默认折叠） */}
-        {events.length > 0 && (
-          <div className="space-y-1.5">
-            {events.map((e, i) => (
-              <ToolEventCard
-                key={i}
-                event={e}
-                pending={isPendingCall(events, i, message.streaming)}
-                onConfirmDecision={onConfirmDecision}
-                confirmBusy={confirmBusy}
-              />
-            ))}
+      <div className="min-w-0 max-w-[90%] space-y-2">
+        {(message.content || message.streaming || message.error) && (
+          <div className="break-words rounded-2xl rounded-tl-sm border border-border bg-card px-4 py-2.5 text-sm text-foreground shadow-sm">
+            {message.content ? (
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponents}>
+                {normalizeMarkdownLinks(message.content)}
+              </ReactMarkdown>
+            ) : message.streaming ? (
+              <span className="text-muted-foreground">思考中…</span>
+            ) : null}
+            {message.streaming && message.content && (
+              <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-gold align-text-bottom" />
+            )}
+            {message.error && <p className="mt-1 text-xs text-destructive">{message.error}</p>}
           </div>
         )}
-        {/* 正文气泡 */}
-        <div className="rounded-2xl rounded-tl-sm border border-border bg-card px-4 py-2.5 text-sm text-foreground shadow-sm">
-          {message.content ? (
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponents}>
-              {normalizeMarkdownLinks(message.content)}
-            </ReactMarkdown>
-          ) : message.streaming ? (
-            <span className="text-muted-foreground">思考中…</span>
-          ) : null}
-          {message.streaming && message.content && (
-            <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-gold align-text-bottom" />
-          )}
-          {message.error && <p className="mt-1 text-xs text-destructive">{message.error}</p>}
-        </div>
+        <EvidenceLinks sources={events.flatMap((event) => event.evidence ?? [])} />
+        {events.map((event, index) => (
+          (event.type === 'tool_confirm' || event.type === 'research_report') && (
+            <ToolEventCard key={index} event={event} onConfirmDecision={onConfirmDecision} confirmBusy={confirmBusy} />
+          )
+        ))}
+        {routine.length > 0 && (
+          <details className="rounded-md border border-border px-2.5 py-1.5 text-xs text-muted-foreground">
+            <summary className="cursor-pointer">检索与工具过程（{routine.length}）</summary>
+            <div className="mt-2 space-y-1.5">
+              {routine.map((event, index) => (
+                <ToolEventCard key={index} event={event} pending={isPendingCall(routine, index, message.streaming)} />
+              ))}
+            </div>
+          </details>
+        )}
       </div>
     </div>
   );

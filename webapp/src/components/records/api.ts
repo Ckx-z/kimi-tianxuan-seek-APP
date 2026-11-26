@@ -122,6 +122,34 @@ export interface TimelineEntry {
 /** 实验进展（v2.2.0，与 status 独立维度，三选一互斥） */
 export type RecordProgress = 'running' | 'finished' | 'xrd_done';
 
+/**
+ * 文献关联（v2.2.0.2「讨论关联」）：记录是由哪篇文献/哪条知识库条目支撑的。
+ * 四个键后端恒给（缺失为空串），旧记录读出来是空数组。
+ */
+export interface LiteratureRef {
+  /** 知识库条目 id（ke_…），无为空串 */
+  entry_id: string;
+  /** 规范化 DOI（10.xxxx/…，可拼 https://doi.org/ 打开），无为空串 */
+  doi: string;
+  /** 本地文献库 paper_id（DOI 命中本地库或条目所属文献），无为空串 */
+  paper_id: string;
+  /** 展示标签：文献标题 / 条目标签 / 纯文本标签，无为空串 */
+  label: string;
+}
+
+/**
+ * 打分结果引用（v2.2.0.2）：值引用（打分历史没有稳定 id，可只给概率值）。
+ * 旧记录 / 无打分关联时为 null。
+ */
+export interface PredictionRef {
+  /** 打分历史记录 id（可空） */
+  history_id: string;
+  /** 成膜概率（可空） */
+  score: number | null;
+  /** OOD 等级（可空，none 表示无） */
+  ood: string;
+}
+
 /** 实验记录（后端落盘结构） */
 export interface RecordItem {
   record_id: string;
@@ -159,9 +187,28 @@ export interface RecordItem {
   date_confidence?: string;
   /** 仅创建响应可能携带：同收藏下编号重复警告 */
   duplicate_experiment_no?: boolean;
+  /**
+   * v2.2.0.2「讨论关联」（助手把一次讨论一键落成实验记录时写入；
+   * 旧记录 / 手工录入的记录没有这些字段 ⇒ 前端整块不显示）：
+   */
+  /** 记录来源说明（如「助手讨论 2026-10-12」），旧记录为空串 */
+  source?: string;
+  /** 关联的文献（知识库条目 id / DOI），旧记录为空数组 */
+  literature_refs?: LiteratureRef[];
+  /** 关联的 DFT 任务 id（DFT 页 `?job=<id>` 跳转），旧记录为空数组 */
+  dft_job_ids?: string[];
+  /** 额外关联的收藏卡 id（单体组，**不含**主关联 favorite_id），旧记录为空数组 */
+  favorite_refs?: string[];
+  /** 打分结果引用（成膜概率 / 打分历史 id），旧记录为 null */
+  prediction_ref?: PredictionRef | null;
 }
 
-/** 创建实验记录请求体 */
+/**
+ * 创建实验记录请求体
+ * 注意（v2.2.0.2）：后端 RecordCreate（api/schemas.py）不含「讨论关联」字段
+ * （source / literature_refs / dft_job_ids / favorite_refs / prediction_ref）——
+ * 这些关联目前只由助手工具 draft_experiment_record 写入记录，前端只读展示。
+ */
 export interface RecordCreateBody {
   favorite_id: string | null;
   aldehyde_smiles: string;

@@ -24,13 +24,28 @@ PAPERS = {
 }
 ALD = "O=Cc1ccc(C=O)cc1"
 AMINE = "Nc1ccc(N)cc1"
+REVIEWED_EVIDENCE = {
+    "training_eligible": True,
+    "review_status": "human_verified",
+    "reviewed_by": "fixture-reviewer",
+    "outcome_state": "success",
+    "claim_type": "reported_fact",
+    "source_locator": {
+        "file_id": "fixture.pdf", "sha256": "a" * 64, "pdf_page": 1,
+        "quote": "A continuous film was observed.",
+    },
+    "conditions": {"temperature": "120 C"},
+    "field_review_status": {"conditions": "human_verified"},
+}
 ENTRIES = [
-    # 正样本（LLM 提取，未复核）
+    # LLM 提取的正样本经核验后仍按 LLM 来源分层
     {"entry_id": "e1", "paper_id": "1", "kind": "film_outcome", "film_label": 1.0,
-     "ald_smiles": ALD, "amine_smiles": AMINE, "evidence": "完整成膜", "source": "llm_extract"},
+     "ald_smiles": ALD, "amine_smiles": AMINE, "evidence": "完整成膜", "source": "llm_extract",
+     "experiment_event_id": "experiment-a", **REVIEWED_EVIDENCE},
     # 正样本（用户确认 → 高权重）
     {"entry_id": "e2", "paper_id": "1", "kind": "film_outcome", "film_label": 1.0,
-     "ald_smiles": ALD, "amine_smiles": "Nc1ccccc1", "evidence": "用户确认成膜", "source": "user"},
+     "ald_smiles": ALD, "amine_smiles": "Nc1ccccc1", "evidence": "用户确认成膜", "source": "user",
+     "experiment_event_id": "experiment-b", **REVIEWED_EVIDENCE},
     # 负样本（不应入队）
     {"entry_id": "e3", "paper_id": "2", "kind": "film_outcome", "film_label": 0.0,
      "ald_smiles": ALD, "amine_smiles": AMINE, "evidence": "失败", "source": "user"},

@@ -167,6 +167,16 @@ hiddenimports = [
     "predictor.gnn_model", "src.predictor.gnn_model",
     "predictor.routing", "src.predictor.routing",
     "predictor.tree_model", "src.predictor.tree_model",
+    # 预测器经 _MEIPASS/src 加载 features 时，frozen finder 先查 src.features。
+    # 描述符还将 features 目录加入 sys.path，chemistry 同样需要嵌套名称。
+    "features.descriptors", "src.features.descriptors",
+    "features.evidence", "src.features.evidence",
+    "features.fingerprints", "src.features.fingerprints",
+    "features.target_encoding", "src.features.target_encoding",
+    "features.chemistry.cache_3d", "src.features.chemistry.cache_3d",
+    "features.chemistry.hard_rules", "src.features.chemistry.hard_rules",
+    "features.chemistry.interaction", "src.features.chemistry.interaction",
+    "features.chemistry.linker_analyzer", "src.features.chemistry.linker_analyzer",
     # PDF 提取（PyMuPDF，原生组件）与 multipart 上传解析
     "fitz", "pymupdf",
     "multipart",

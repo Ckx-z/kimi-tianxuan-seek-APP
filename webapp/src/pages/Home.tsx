@@ -1,6 +1,6 @@
 /**
- * 首页仪表盘（完整实现）
- * - 四张统计卡：收藏数 / 实验记录数 / 方案数 / 建议数
+ * 科研工作台
+ * - 优先展示继续会话、查文献和实验进展
  * - 最近实验记录（前 5 条）
  * - 最新批次建议预览（最新 batch 的 2 条）
  * - 后端健康状态指示（绿点在线 / 灰点未连接）
@@ -8,16 +8,18 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Star, FlaskConical, ClipboardList, Lightbulb, ArrowRight } from 'lucide-react';
+import { ArrowRight, BookOpen, Bot, ClipboardList, FlaskConical, Lightbulb, Star } from 'lucide-react';
+import membraneIllustration from '@/assets/illustrations/cof-membrane.webp';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
 import { KpiCard, type KpiCardProps } from '@/components/home/KpiCard';
 import { PageHeader } from '@/components/layout/PageHeader';
+import { assistantApi, type AssistantSessionMeta } from '@/components/assistant/api';
 import { favoritesApi, healthApi, iterateApi, recordsApi, BackendUnavailableError } from '@/lib/api';
 import type { ExperimentRecord, Favorite, Plan, Suggestion } from '@/types';
-import { experimentTime } from '@/components/records/meta';
+import { experimentTime, progressMeta } from '@/components/records/meta';
 import { confidenceLevel } from '@/lib/format';
 
 /**
@@ -65,6 +67,7 @@ export default function Home() {
   const [records, setRecords] = useState<ExperimentRecord[]>([]);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [recentSession, setRecentSession] = useState<AssistantSessionMeta | null>(null);
   const [online, setOnline] = useState<boolean | null>(null); // null=检测中
   const [loading, setLoading] = useState(true);
 
@@ -76,18 +79,20 @@ export default function Home() {
         await healthApi.check();
         if (cancelled) return;
         setOnline(true);
-        // 并行拉取仪表盘数据
-        const [fav, rec, pln, sug] = await Promise.all([
+        void assistantApi.listSessions().then((sessions) => {
+          if (!cancelled) setRecentSession(sessions[0] ?? null);
+        }).catch(() => { /* 主助手未配置时仍保留对话入口 */ });
+        const [fav, rec, pln, sug] = await Promise.allSettled([
           favoritesApi.list(),
           recordsApi.list(),
           iterateApi.listPlans(),
           iterateApi.listSuggestions(),
         ]);
         if (cancelled) return;
-        setFavorites(Array.isArray(fav) ? fav : []);
-        setRecords(Array.isArray(rec) ? rec : []);
-        setPlans(Array.isArray(pln) ? pln : []);
-        setSuggestions(Array.isArray(sug) ? sug : []);
+        if (fav.status === 'fulfilled' && Array.isArray(fav.value)) setFavorites(fav.value);
+        if (rec.status === 'fulfilled' && Array.isArray(rec.value)) setRecords(rec.value);
+        if (pln.status === 'fulfilled' && Array.isArray(pln.value)) setPlans(pln.value);
+        if (sug.status === 'fulfilled' && Array.isArray(sug.value)) setSuggestions(sug.value);
       } catch (e) {
         if (!cancelled && e instanceof BackendUnavailableError) setOnline(false);
       } finally {
@@ -106,6 +111,22 @@ export default function Home() {
       .slice(0, 5),
     [records],
   );
+  const runningCount = records.filter((record) => (record.progress ?? 'running') === 'running').length;
+  const researchActions = [
+    {
+      icon: Bot,
+      label: recentSession ? '继续最近会话' : '打开科研助手',
+      detail: recentSession?.title || '核对文献证据，讨论实验进展',
+      to: recentSession ? `/assistant?session_id=${encodeURIComponent(recentSession.session_id)}` : '/assistant',
+    },
+    { icon: BookOpen, label: '查找科研证据', detail: '查文献、正文与 SI、实验事件', to: '/knowledge' },
+    {
+      icon: FlaskConical,
+      label: '查看实验进展',
+      detail: runningCount > 0 ? `${runningCount} 条实验进行中` : '打开实验记录与时间线',
+      to: runningCount > 0 ? '/records?progress=running' : '/records',
+    },
+  ];
 
   // 最新批次的建议（取 batch 最大的 2 条，按创建时间倒序）
   const latestSuggestions = useMemo(() => {
@@ -159,23 +180,32 @@ export default function Home() {
     <div className="space-y-7">
       {/* 页头：标题 + 后端状态 */}
       <PageHeader
-        title="COF 科研系统"
-        subtitle="机器学习辅助的 COF 成膜条件推荐与实验管理"
+        title="科研工作台"
         accent
         actions={(
-          <div className="flex items-center gap-2 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs">
-            <span
-              className={
-                online === null
-                  ? 'h-2 w-2 animate-pulse rounded-full bg-muted-foreground'
-                  : online
-                    ? 'h-2 w-2 rounded-full bg-success'
-                    : 'h-2 w-2 rounded-full bg-muted-foreground'
-              }
+          <div className="flex items-center gap-4">
+            <img
+              src={membraneIllustration}
+              alt=""
+              width={360}
+              height={240}
+              decoding="async"
+              className="hidden h-auto w-24 shrink-0 md:block xl:w-28"
             />
-            <span className="text-muted-foreground">
-              {online === null ? '检测中…' : online ? '后端已连接' : '后端未连接'}
-            </span>
+            <div className="flex items-center gap-2 rounded-full border border-border/70 bg-card px-3 py-1.5 text-xs">
+              <span
+                className={
+                  online === null
+                    ? 'h-2 w-2 animate-pulse rounded-full bg-muted-foreground'
+                    : online
+                      ? 'h-2 w-2 rounded-full bg-success'
+                      : 'h-2 w-2 rounded-full bg-muted-foreground'
+                }
+              />
+              <span className="text-muted-foreground">
+                {online === null ? '检测中…' : online ? '后端已连接' : '后端未连接'}
+              </span>
+            </div>
           </div>
         )}
       />
@@ -183,16 +213,28 @@ export default function Home() {
       {/* 后端未连接时的优雅降级提示 */}
       {online === false && (
         <div className="rounded-xl border border-dashed border-gold/50 bg-gold-muted/40 px-5 py-4 text-sm text-muted-foreground">
-          后端未连接：请启动 FastAPI 服务（http://localhost:8000）后刷新页面。下方展示的是离线占位数据。
+          后端暂未连接。可在 <Link to="/settings?section=system" className="font-medium text-primary underline underline-offset-2">系统与诊断</Link> 查看连接状态。
         </div>
       )}
 
-      {/* 四张统计卡（仪表化：数值焦点 + 真实迷你趋势） */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        {stats.map((s) => (
-          <KpiCard key={s.label} {...s} loading={loading} />
+      <section aria-label="常用科研操作" className="grid gap-3 lg:grid-cols-3">
+        {researchActions.map(({ icon: Icon, label, detail, to }) => (
+          <Link
+            key={label}
+            to={to}
+            className="group flex min-h-24 items-center gap-3 rounded-xl border border-border bg-card px-4 py-4 transition-colors hover:border-primary/50 hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <Icon className="h-5 w-5" aria-hidden />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-semibold text-foreground">{label}</span>
+              <span className="mt-0.5 block truncate text-sm text-muted-foreground" title={detail}>{detail}</span>
+            </span>
+            <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground group-hover:text-primary" aria-hidden />
+          </Link>
         ))}
-      </div>
+      </section>
 
       <div className="grid gap-6 lg:grid-cols-2">
         {/* 最近实验记录 */}
@@ -213,22 +255,23 @@ export default function Home() {
                 <EmptyHeader>
                   <EmptyMedia variant="icon"><FlaskConical /></EmptyMedia>
                   <EmptyTitle className="text-sm">暂无实验记录</EmptyTitle>
-                  <EmptyDescription className="text-xs">
-                    从「实验记录」新建，或在打分页保存方案后自动归档
-                  </EmptyDescription>
+                  <Link to="/records?new=1" className="text-sm text-primary hover:underline">新建实验记录</Link>
                 </EmptyHeader>
               </Empty>
             ) : (
               <ul className="stagger divide-y divide-border/70">
                 {recentRecords.map((r) => (
-                  <li key={r.record_id} className="flex items-center justify-between py-2.5 text-sm">
-                    <span className="font-medium text-foreground">{r.experiment_no}</span>
-                    <span className="num-data text-xs text-muted-foreground">
-                      {experimentTime(r).date}
-                      {experimentTime(r).isFallback && (
-                        <span className="ml-1 text-muted-foreground/60">（录入）</span>
-                      )}
-                    </span>
+                  <li key={r.record_id}>
+                    <Link
+                      to={`/records?record_id=${encodeURIComponent(r.record_id)}`}
+                      className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded px-1 py-2.5 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <span className="flex-1 font-medium text-foreground">{r.experiment_no || r.record_id}</span>
+                      <span className="text-xs text-muted-foreground">{progressMeta(r.progress).label}</span>
+                      <span className="num-data text-xs text-muted-foreground" title={experimentTime(r).hint}>
+                        {experimentTime(r).date}
+                      </span>
+                    </Link>
                   </li>
                 ))}
               </ul>
@@ -280,6 +323,12 @@ export default function Home() {
           </CardContent>
         </Card>
       </div>
+      <section className="space-y-3" aria-labelledby="research-stats">
+        <h2 id="research-stats" className="text-base font-semibold text-foreground">科研统计</h2>
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          {stats.map((s) => <KpiCard key={s.label} {...s} loading={loading} />)}
+        </div>
+      </section>
     </div>
   );
 }

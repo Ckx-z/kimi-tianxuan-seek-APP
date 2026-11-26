@@ -509,8 +509,14 @@ def dismiss_nudge(req: AssistantNudgeDismiss):
 # 深度研究（v1.6.0 P1）：SSE 研究流 + 报告 CRUD + docx 导出
 # ---------------------------------------------------------------------------
 
+class ResearchScopeRequest(AssistantResearchRequest):
+    """Add a fully local retrieval scope while keeping the legacy web option."""
+
+    local_only: bool = False
+
+
 @router.post("/research")
-def research_chat(req: AssistantResearchRequest):
+def research_chat(req: ResearchScopeRequest):
     """深度研究：plan → 逐子问题检索 → 批判补搜 → 带引用报告（SSE）。
 
     事件契约见 src/assistant/research.py 头注释：plan / step_start /
@@ -542,9 +548,10 @@ def research_chat(req: AssistantResearchRequest):
     def gen():
         try:
             research = _research()
+            scope = {"local_only": True} if req.local_only else {}
             for ev in research.run_research(question, allow_web=req.allow_web,
                                             session_id=req.session_id,
-                                            attachments=att_metas):
+                                            attachments=att_metas, **scope):
                 yield _sse(ev)
         except Exception as exc:  # 兜底：任何意外都走 error 事件
             logger.exception("research 异常")

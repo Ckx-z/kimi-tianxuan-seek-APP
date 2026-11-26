@@ -104,6 +104,37 @@ def test_save_settings_roundtrip():
     assert "sk-save-12345678" not in json.dumps(s)
 
 
+def test_edit_model_retains_local_key_and_unrelated_settings():
+    _write_local({
+        "base_url": "https://x.example/v1/", "api_key": "fixture-key", "model": "Before",
+        "assistant_memory_enabled": False,
+    })
+
+    client.save_settings("https://x.example/v1", "", "After", retain_api_key=True)
+
+    saved = json.loads(client.LOCAL_SETTINGS.read_text(encoding="utf-8"))
+    assert saved["api_key"] == "fixture-key"
+    assert saved["assistant_memory_enabled"] is False
+    assert client.get_settings()["model"] == "After"
+
+
+def test_edit_model_keeps_environment_credentials_at_their_source(monkeypatch):
+    monkeypatch.setenv("COF_LLM_BASE_URL", "https://env.example/v1")
+    monkeypatch.setenv("COF_LLM_API_KEY", "fixture-env-key")
+    monkeypatch.setenv("COF_LLM_MODEL", "Before")
+
+    client.save_settings("https://env.example/v1/", "", "After", retain_api_key=True)
+
+    disk = client.LOCAL_SETTINGS.read_text(encoding="utf-8")
+    assert "fixture-env-key" not in disk
+    assert client.get_settings()["key_source"] == "env"
+    assert client.get_settings()["model"] == "After"
+
+    monkeypatch.setenv("COF_LLM_BASE_URL", "https://other.example/v1")
+    assert client.get_settings()["base_url"] == "https://other.example/v1"
+    assert client.get_settings()["model"] == "Before"
+
+
 # ---------------------------------------------------------------- 调用与缓存
 
 def _configured():
@@ -156,3 +187,32 @@ def test_test_connection(monkeypatch):
     monkeypatch.setattr(client, "_http_chat", boom)
     ok, msg = client.test_connection()
     assert ok is False and "连接失败" in msg
+
+
+def test_draft_connection_uses_entered_model_without_saving(monkeypatch):
+    _configured()
+    before = client.LOCAL_SETTINGS.read_bytes()
+
+    def fake_http(config, *_args, **_kwargs):
+        assert config["model"] == "Draft"
+        assert config["api_key"] == "sk-x-12345678"
+        return "pong sk-x-12345678"
+
+    monkeypatch.setattr(client, "_http_chat", fake_http)
+    ok, message = client.test_connection_draft(
+        "https://x.example/v1/", "", "Draft", retain_api_key=True)
+
+    assert ok and "pong" in message and "sk-x-12345678" not in message
+    assert client.LOCAL_SETTINGS.read_bytes() == before
+
+
+def test_retained_key_is_rejected_for_another_endpoint(monkeypatch):
+    _configured()
+    before = client.LOCAL_SETTINGS.read_bytes()
+    monkeypatch.setattr(client, "_http_chat", lambda *args, **kwargs: pytest.fail("Unexpected HTTP call"))
+
+    for action in (client.test_connection_draft, client.save_settings):
+        with pytest.raises(ValueError, match="服务地址已变化"):
+            action("https://other.example/v1", "", "Draft", retain_api_key=True)
+
+    assert client.LOCAL_SETTINGS.read_bytes() == before

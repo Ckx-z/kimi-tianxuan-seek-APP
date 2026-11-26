@@ -23,7 +23,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { createRecord, type FavoriteItem, type FolderItem, type RecordProgress } from './api';
-import { PROGRESS_OPTIONS } from './meta';
+import { OUTCOME_OPTIONS, OUTCOME_RUNNING_HINT, outcomeDisabled, PROGRESS_OPTIONS } from './meta';
 
 /** conditions 九键（与后端契约一致） */
 const CONDITION_FIELDS: { key: string; label: string; placeholder: string }[] = [
@@ -72,6 +72,12 @@ export default function RecordForm({ favorites, folders = [], favoriteId, onFavo
   const [outcome, setOutcome] = useState<'film' | 'partial' | 'failed'>('film');
   /** 实验进展（v2.2.0，三选一互斥，默认「实验进行中」） */
   const [progress, setProgress] = useState<RecordProgress>('running');
+  /**
+   * v2.2.0.1 联动：进展为「实验进行中」时不填结果 —— 选择器整组禁用，
+   * 提交时 outcome 为空串；切换回「实验结束 / XRD 已完成」后恢复可选
+   * （已选的取值保留在 state 里，切回来即恢复，不用重选）。
+   */
+  const outcomeLocked = outcomeDisabled(progress);
   const [strength, setStrength] = useState('');
   const [operator, setOperator] = useState('');
   const [notes, setNotes] = useState('');
@@ -136,7 +142,8 @@ export default function RecordForm({ favorites, folders = [], favoriteId, onFavo
         aldehyde_smiles: freeMode ? aldehydeSmiles.trim() : '',
         amine_smiles: freeMode ? amineSmiles.trim() : '',
         conditions,
-        outcome: draft && !outcome ? '' : outcome,
+        // v2.2.0.1：进行中的实验不记结果 → 提交空串（后端也按 running 归一兜底）
+        outcome: outcomeLocked ? '' : draft && !outcome ? '' : outcome,
         strength: strength.trim(),
         notes: notes.trim(),
         operator: operator.trim(),
@@ -282,27 +289,31 @@ export default function RecordForm({ favorites, folders = [], favoriteId, onFavo
         </div>
       </div>
 
-      {/* 结果三选 */}
+      {/* 结果三选（v2.2.0.1：进展为「实验进行中」时整组禁用、不提交结果） */}
       <div className="space-y-1.5">
-        <Label>实验结果</Label>
+        <Label>实验结果{outcomeLocked ? '（实验进行中，不可填）' : ''}</Label>
         <RadioGroup
-          value={outcome}
+          value={outcomeLocked ? '' : outcome}
           onValueChange={(v) => setOutcome(v as 'film' | 'partial' | 'failed')}
-          className="flex gap-4"
+          disabled={outcomeLocked}
+          className={outcomeLocked ? 'flex flex-wrap gap-4 opacity-60' : 'flex flex-wrap gap-4'}
         >
-          <div className="flex items-center gap-1.5">
-            <RadioGroupItem value="film" id="outcome-film" />
-            <Label htmlFor="outcome-film" className="font-normal">成膜</Label>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <RadioGroupItem value="partial" id="outcome-partial" />
-            <Label htmlFor="outcome-partial" className="font-normal">部分成膜</Label>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <RadioGroupItem value="failed" id="outcome-failed" />
-            <Label htmlFor="outcome-failed" className="font-normal">失败</Label>
-          </div>
+          {OUTCOME_OPTIONS.map((opt) => (
+            <div key={opt.value} className="flex items-center gap-1.5">
+              <RadioGroupItem
+                value={opt.value}
+                id={`outcome-${opt.value}`}
+                disabled={outcomeLocked}
+              />
+              <Label htmlFor={`outcome-${opt.value}`} className="font-normal">
+                {opt.label}
+              </Label>
+            </div>
+          ))}
         </RadioGroup>
+        {outcomeLocked ? (
+          <p className="text-xs text-muted-foreground">— {OUTCOME_RUNNING_HINT}</p>
+        ) : null}
       </div>
 
       {/* 实验进展三选一（与实验结果独立维度，默认「实验进行中」） */}

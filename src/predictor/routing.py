@@ -19,6 +19,7 @@ tree_v4_noTE 无 te_rates 走原 v3 路径，两者均已被 attribution.py 支�
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 from pathlib import Path
 
 from .tree_model import MODELS_DIR, TreeFilmPredictor
@@ -46,12 +47,22 @@ _ROUTE_REASONS_ZH = {
 }
 
 
+@lru_cache(maxsize=16384)
+def _molecule_key(smiles: str) -> str:
+    """单体身份采用规范化结构，模型输入及历史先验映射保持原样。"""
+    from rdkit import Chem
+    molecule = Chem.MolFromSmiles(smiles) if smiles else None
+    return Chem.MolToSmiles(molecule, canonical=True, isomericSmiles=True) if molecule else smiles
+
+
 class MonomerPool:
     """训练单体池：判断醛/胺 SMILES 是否在训练集中出现过。"""
 
     def __init__(self, aldehydes, amines):
         self.aldehydes = frozenset(aldehydes)
         self.amines = frozenset(amines)
+        self._aldehyde_keys = frozenset(_molecule_key(s) for s in self.aldehydes)
+        self._amine_keys = frozenset(_molecule_key(s) for s in self.amines)
 
     @classmethod
     def load(cls, path: str | Path = MONOMER_POOL_PATH) -> "MonomerPool":
@@ -64,10 +75,10 @@ class MonomerPool:
         return cls(data["aldehydes"], data["amines"])
 
     def ald_seen(self, smiles: str) -> bool:
-        return smiles in self.aldehydes
+        return smiles in self.aldehydes or _molecule_key(smiles) in self._aldehyde_keys
 
     def amine_seen(self, smiles: str) -> bool:
-        return smiles in self.amines
+        return smiles in self.amines or _molecule_key(smiles) in self._amine_keys
 
     def route_key(self, ald_smiles: str, amine_smiles: str) -> str:
         """返回路由键：in_pool / ald_unseen / amine_unseen / both_unseen。"""
@@ -97,6 +108,16 @@ class RoutedTreePredictor:
         self.pool_model.load()
         self.extrap_model.load()
         self.pool = MonomerPool.load(self.monomer_pool_path)
+        # v5 的真实训练人口已从 3094 行变为 6798 行，随包 JSON 仍是 v4 池。
+        # 模型内嵌先验的键来自该 checkpoint 的训练数据，比旧 JSON 更可靠。
+        # 仅默认资产使用该来源；显式传入的自定义池保持既有覆盖语义。
+        rates = getattr(self.pool_model, "te_rates", None)
+        if (self.monomer_pool_path.resolve() == MONOMER_POOL_PATH.resolve()
+                and isinstance(rates, dict)
+                and isinstance(rates.get("ald_rate"), dict)
+                and isinstance(rates.get("amine_rate"), dict)
+                and rates["ald_rate"] and rates["amine_rate"]):
+            self.pool = MonomerPool(rates["ald_rate"], rates["amine_rate"])
 
     def route_for(self, ald_smiles: str, amine_smiles: str) -> tuple[TreeFilmPredictor, str, str]:
         """返回 (实际使用的 TreeFilmPredictor, 路由键, 路由原因中文)。

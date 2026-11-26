@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from ..schemas import LLMSettings, WebSearchSettings
 
 router = APIRouter(prefix="/api/llm", tags=["llm"])
+
+
+class ConnectionDraft(LLMSettings):
+    retain_api_key: bool = False
 
 
 @router.get("/settings")
@@ -16,10 +20,13 @@ def get_settings():
 
 
 @router.put("/settings")
-def put_settings(req: LLMSettings):
+def put_settings(req: ConnectionDraft):
     from llm import client
-    client.save_settings(req.base_url.strip(), req.api_key.strip(),
-                         req.model.strip())
+    options = {"retain_api_key": True} if req.retain_api_key else {}
+    try:
+        client.save_settings(req.base_url, req.api_key, req.model, **options)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"saved": True, "configured": client.is_configured()}
 
 
@@ -42,9 +49,16 @@ def put_search_settings(req: WebSearchSettings):
 
 
 @router.post("/test")
-def test_connection():
+def test_connection(req: ConnectionDraft | None = None):
     from llm import client
-    ok, msg = client.test_connection()
+    if req is None:
+        ok, msg = client.test_connection()
+    else:
+        try:
+            ok, msg = client.test_connection_draft(
+                req.base_url, req.api_key, req.model, retain_api_key=req.retain_api_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": ok, "message": msg}
 
 

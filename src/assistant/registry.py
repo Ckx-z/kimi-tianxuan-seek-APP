@@ -20,7 +20,14 @@ from .tools.brief import get_daily_brief
 from .tools.diary import read_diary
 from .tools.favorites import list_favorites_tool, manage_favorite, manage_favorite_impact
 from .tools.graphrag import query_graphrag_tool
+from .tools.litexperiment import (SEARCH_SCHEMA as SEARCH_EXPERIMENT_SCHEMA,
+                                 READ_SCHEMA as READ_EXPERIMENT_SCHEMA,
+                                 search_experiments, read_experiment)
 from .tools.litgraph import TOOL_SCHEMA as LIT_GRAPH_SCHEMA, lit_graph_tool
+from .tools.littext import (READ_SCHEMA as READ_LITERATURE_TEXT_SCHEMA,
+                            SEARCH_SCHEMA as SEARCH_LITERATURE_TEXT_SCHEMA,
+                            read_literature_pdf_pages,
+                            search_literature_fulltext)
 from .tools.litfigure import TOOL_SCHEMA as VIEW_FIGURE_SCHEMA
 from .tools.litfigure import confirm_impact as view_figure_impact
 from .tools.litfigure import view_figure
@@ -86,6 +93,20 @@ TOOLS: dict = {
                 },
             },
         },
+    },
+    "search_literature_fulltext": {
+        "handler": search_literature_fulltext,
+        "schema": SEARCH_LITERATURE_TEXT_SCHEMA,
+    },
+    "search_literature_experiments": {
+        "handler": search_experiments, "schema": SEARCH_EXPERIMENT_SCHEMA,
+    },
+    "read_literature_experiment": {
+        "handler": read_experiment, "schema": READ_EXPERIMENT_SCHEMA,
+    },
+    "read_literature_pdf_pages": {
+        "handler": read_literature_pdf_pages,
+        "schema": READ_LITERATURE_TEXT_SCHEMA,
     },
     # G1+G2：文献关系图（引用/相似/实体/指标）—— 与 query_graphrag 的化学反应网络互补
     "lit_graph": {
@@ -356,10 +377,13 @@ TOOLS: dict = {
             "type": "function",
             "function": {
                 "name": "draft_experiment_record",
-                "description": "【写操作，需用户二次确认】根据对话内容起草实验"
-                               "记录，以草稿状态保存（不影响正式统计，用户稍后"
-                               "在实验记录页编辑转正）。需要 favorite_id 或醛/胺"
-                               "SMILES 至少其一。",
+                "description": "【写操作，需用户二次确认】把当前讨论的结论一键"
+                               "落成一条实验记录草稿（状态草稿、实验进展＝实验"
+                               "进行中，进行中的实验不记结果，不影响正式统计，"
+                               "用户稍后在实验记录页编辑转正）。需要 favorite_id "
+                               "或醛/胺 SMILES 至少其一。可一并写入讨论涉及的"
+                               "文献条目 / DFT 任务 / 收藏卡 / 打分结果引用与"
+                               "实验条件（conditions）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -372,19 +396,73 @@ TOOLS: dict = {
                         "outcome": {"type": "string",
                                     "enum": ["film", "partial", "failed", ""],
                                     "description": "结果：film 成膜 / partial 部分"
-                                                   " / failed 失败，可留空"},
+                                                   " / failed 失败。兼容保留参数："
+                                                   "新记录进展为「实验进行中」，"
+                                                   "进行中的实验不记结果，该值"
+                                                   "不会写入记录"},
                         "notes": {"type": "string",
                                   "description": "备注 / 现象描述"},
                         "operator": {"type": "string", "description": "操作人"},
                         "experiment_no": {"type": "string",
                                           "description": "实验编号（可留空）"},
                         "conditions": {"type": "object",
-                                       "description": "实验条件（solvent_1/"
-                                                      "temperature_c 等，可选）"},
+                                       "description": "实验条件（沿用记录既有结构："
+                                                      "solvent_1/solvent_2/eluent/"
+                                                      "modulator/catalyst/"
+                                                      "temperature_c/time_days/"
+                                                      "vessel/addition_order，"
+                                                      "可选）"},
                         "self_summary": {"type": "string",
                                          "description": "自我总结（可选）"},
                         "mistakes": {"type": "string",
                                      "description": "本人认为的失误（可选）"},
+                        "source": {"type": "string",
+                                   "description": "记录来源说明，如「助手讨论 "
+                                                  "2026-10-12」（可选）"},
+                        "literature_refs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "关联的文献（可选，可多条）：知识库"
+                                           "条目 ID（ke_…）或 DOI（10.xxxx/…）。"
+                                           "查不到的条目 ID 会被丢弃，不会留下"
+                                           "假引用",
+                        },
+                        "dft_job_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "关联的 DFT 任务 ID（可选，可多条，"
+                                           "用于 DFT 页 ?job=<id> 跳转）；"
+                                           "任务不存在时会被丢弃",
+                        },
+                        "favorite_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "额外关联的收藏卡 ID（单体组，可选，"
+                                           "可多个；主关联仍用 favorite_id）；"
+                                           "收藏不存在时会被丢弃",
+                        },
+                        "prediction_ref": {
+                            "type": "object",
+                            "description": "打分结果引用（可选）：成膜概率值等",
+                            "properties": {
+                                "history_id": {"type": "string",
+                                               "description": "打分历史记录 ID"},
+                                "score": {"type": "number",
+                                          "description": "成膜概率（0-1）"},
+                                "ood": {"type": "string",
+                                        "description": "OOD 等级"},
+                            },
+                        },
+                        "prediction_score": {
+                            "type": "number",
+                            "description": "成膜概率值（可选，等价于 "
+                                           "prediction_ref.score）",
+                        },
+                        "prediction_history_id": {
+                            "type": "string",
+                            "description": "打分历史记录 ID（可选，等价于 "
+                                           "prediction_ref.history_id）",
+                        },
                     },
                     "required": [],
                 },

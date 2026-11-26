@@ -80,9 +80,15 @@ def load_graph(app_root=None):
 
 
 def get_reactions(G):
-    """返回所有 reaction 节点"""
+    """Return candidate experimental nodes, excluding generated training rows."""
+    try:
+        from src.literature.provenance import is_generated
+    except ModuleNotFoundError:
+        # Preserve direct ``python minimax/bridge/query_graphrag.py`` use.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from src.literature.provenance import is_generated
     for nid, data in G.nodes(data=True):
-        if data.get('node_type') == 'reaction':
+        if data.get('node_type') == 'reaction' and not is_generated(data):
             yield nid, data
 
 

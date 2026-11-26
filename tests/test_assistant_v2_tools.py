@@ -28,6 +28,7 @@ from src.assistant.tools import favorites as fav_tool  # noqa: E402
 from src.assistant.tools import history as history_tool  # noqa: E402
 from src.assistant.tools import plan as plan_tool  # noqa: E402
 from src.assistant.tools import records as records_tool  # noqa: E402
+from src.assistant.context import _records_block  # noqa: E402
 from src.dft import cache as dft_cache  # noqa: E402
 from src.dft import jobs as dft_jobs  # noqa: E402
 from src.dft import log as dft_log  # noqa: E402
@@ -37,6 +38,27 @@ from src.utils import predict_log  # noqa: E402
 
 TP = "O=CC1=C(C=O)C(=O)C(C=O)=C1O"   # 均苯三甲醛类醛单体
 PA = "Nc1ccc(N)cc1"                   # 对苯二胺
+
+
+def test_selected_record_context_is_exact_and_respects_favorite(monkeypatch):
+    record_id = "rec_20261126_001"
+    record = {
+        "record_id": record_id, "favorite_id": "fav_a", "experiment_no": "A1",
+        "progress": "running", "outcome": "film", "conditions": {"time_days": 2},
+    }
+    seen = []
+
+    def get_record(identifier):
+        seen.append(identifier)
+        return record if identifier == record_id else None
+
+    monkeypatch.setattr(rec_store, "get_record", get_record)
+    selected = _records_block({"favorite_id": "fav_a", "record_id": record_id})
+    assert "A1" in selected and "time_days=2" in selected
+    assert "film" not in selected
+    mismatched = _records_block({"favorite_id": "fav_b", "record_id": record_id})
+    assert "指定记录不可用" in mismatched and "A1" not in mismatched
+    assert seen == [record_id, record_id]
 
 
 @pytest.fixture()

@@ -31,6 +31,9 @@ import {
   Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
 import { LiteratureFiguresPanel } from './LiteratureFiguresPanel';
+import { PaperIdentityPanel } from '../library/PaperIdentityPanel';
+import { PaperCollectionPanel } from '../library/PaperCollectionPanel';
+import { LiteratureEvidenceReviewPanel } from '../library/LiteratureEvidenceReviewPanel';
 
 const BASE = '/api/literature';
 
@@ -58,12 +61,27 @@ interface PaperDetail {
 }
 
 interface Entry {
+  provenance?: { category: string; is_synthetic: boolean; reason: string };
   entry_id: string;
   paper_id: string;
   group_id: string;
   experiment: string;
   kind: string;
-  film_label?: number;
+  film_label?: number | null;
+  experiment_event_id?: string;
+  review_status?: string;
+  reviewed_by?: string;
+  claim_type?: string;
+  outcome_state?: string;
+  /** F2：后端标记该条目的 outcome_state 是否为显式写入（老条目为 false）。 */
+  outcome_state_explicit?: boolean;
+  film_type?: string;
+  training_eligible?: boolean;
+  training_readiness?: { eligible: boolean; reasons: string[]; messages?: string[] };
+  source_locator?: {
+    file_id?: string; source_file?: string; pdf_page?: number;
+    printed_page?: string; table?: string; figure?: string; row?: string;
+  };
   technique?: string;
   metrics?: { name: string; value: number; unit?: string }[];
   ald_smiles?: string;
@@ -134,6 +152,15 @@ const KIND_LABEL: Record<string, string> = {
   conclusion: '结论', dft: 'DFT 计算',
 };
 
+const REVIEW_LABEL: Record<string, string> = {
+  human_verified: '人工已核验', agent_checked: 'Agent已核对',
+  disputed: '存在争议', rejected: '已拒绝', unreviewed: '待核验',
+};
+const CLAIM_LABEL: Record<string, string> = {
+  author_interpretation: '作者解释', calculated_value: '计算值',
+  exploration_hypothesis: '待验证假设',
+};
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
@@ -162,6 +189,16 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 function EntryBadge({ e }: { e: Partial<Entry> }) {
+  // F2 修复：只有「显式写入」的未决结果才显示待核验徽标。
+  // 老条目没有 outcome_state 字段（后端默认补 uncertain 但标记 explicit=false），
+  // 必须继续按 film_label 显示 成膜/边界/不成膜，不能被回归成「结果待核验」。
+  const explicitPending = e.outcome_state_explicit === true
+    && !['success', 'failed'].includes(e.outcome_state ?? 'uncertain');
+  if (e.kind === 'film_outcome' && explicitPending) {
+    const text = e.outcome_state === 'not_attempted' ? '未尝试成膜'
+      : e.outcome_state === 'not_reported' ? '未报告成膜' : '结果待核验';
+    return <Badge variant="outline">{text}</Badge>;
+  }
   if (e.kind === 'film_outcome' && e.film_label != null) {
     const cls = e.film_label >= 1
       ? 'border-success/40 bg-success/10 text-success'
@@ -584,13 +621,20 @@ export function LiteratureKnowledgeSection({
         }
       }
       // 2) 条目入库
+      let entryMsg = '知识条目 0 条';
       if (chosen.length > 0) {
-        await req(`/${encodeURIComponent(paperId)}/entries`, {
+        const result = await req<{ count: number; created_count?: number; existing_count?: number;
+          graph_errors?: { error: string }[] }>(`/${encodeURIComponent(paperId)}/entries`, {
           method: 'POST',
           body: JSON.stringify({ entries: chosen }),
         });
+        entryMsg = `知识条目新增 ${result.created_count ?? result.count} 条`
+          + (result.existing_count ? `，已存在 ${result.existing_count} 条` : '');
+        if (result.graph_errors?.length) {
+          toast.warning('条目已保存，部分图谱同步未完成；可重试同步');
+        }
       }
-      toast.success(`已入库 ${chosen.length} 条并同步知识图谱${figMsg}`);
+      toast.success(`${entryMsg}${figMsg}；原文核验状态单独保留`);
       setParseOpen(false);
       await loadEntries(paperId);
       // 图谱面板自带加载逻辑：换 key 强制重挂载以显示刚入库的文献图
@@ -681,9 +725,10 @@ export function LiteratureKnowledgeSection({
 
   const groups: [string, Entry[]][] = [];
   for (const e of entries) {
-    const g = groups.find(([gid]) => gid === e.group_id);
+    const groupKey = e.experiment_event_id || e.group_id;
+    const g = groups.find(([gid]) => gid === groupKey);
     if (g) g[1].push(e);
-    else groups.push([e.group_id, [e]]);
+    else groups.push([groupKey, [e]]);
   }
 
   const paper = papers.find((p) => p.paper_id === paperId);
@@ -702,7 +747,7 @@ export function LiteratureKnowledgeSection({
             variant="outline"
             disabled={importing}
             onClick={() => void runGraphImport()}
-            title="把随包知识图谱（5713 篇文献的反应节点）导入为结构化条目（幂等）"
+            title="导入经来源筛选的图谱历史候选，排除增强及规则样本；条目数不等于论文数"
           >
             {importing
               ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -790,6 +835,9 @@ export function LiteratureKnowledgeSection({
                     </Button>
                   </div>
 
+                  <PaperCollectionPanel paperId={paper.paper_id} />
+                  <PaperIdentityPanel paperId={paper.paper_id} />
+                  <LiteratureEvidenceReviewPanel paperId={paper.paper_id} onSelectPaper={setPaperId} />
                   {/* v1.9.3：附件（主文 + 补充信息 SI）——可随时补传/复用 */}
                   <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed border-border px-3 py-2">
                     <input
@@ -932,7 +980,11 @@ export function LiteratureKnowledgeSection({
                               {rows.map((e) => (
                                 <div key={e.entry_id}
                                      className="flex flex-wrap items-start gap-2 px-3 py-2 text-xs">
-                                  <EntryBadge e={e} />
+                                    <EntryBadge e={e} />
+                                    {e.provenance?.is_synthetic && <Badge variant="outline" className="ml-1 border-amber-500 text-amber-700">生成样本 · 非文献实验</Badge>}
+                                  <Badge variant="outline">
+                                    {REVIEW_LABEL[e.review_status ?? 'unreviewed'] ?? '待核验'}
+                                  </Badge>
                                   {e.technique && (
                                     <Badge variant="outline">{e.technique}</Badge>
                                   )}
@@ -952,6 +1004,30 @@ export function LiteratureKnowledgeSection({
                                           title={e.evidence}>
                                       依据：{e.evidence}
                                     </span>
+                                    {e.claim_type && e.claim_type !== 'reported_fact' && (
+                                      <span className="block text-warning">
+                                        {CLAIM_LABEL[e.claim_type] ?? e.claim_type}
+                                      </span>
+                                    )}
+                                    <span className="block text-muted-foreground">
+                                      {e.source_locator?.source_file || e.source_file || '原文文件待关联'}
+                                      {e.source_locator?.pdf_page ? ` · PDF第${e.source_locator.pdf_page}页` : ' · 页码待核对'}
+                                      {e.source_locator?.table ? ` · ${e.source_locator.table}` : ''}
+                                      {e.source_locator?.figure ? ` · ${e.source_locator.figure}` : ''}
+                                      {e.source_locator?.file_id && attachments.some(
+                                        (a) => a.file_id === e.source_locator?.file_id) && (
+                                        <a className="ml-2 underline" target="_blank" rel="noreferrer"
+                                           href={`${attachmentUrl(e.source_locator.file_id)}#page=${e.source_locator.pdf_page || 1}`}>
+                                          查看原文
+                                        </a>
+                                      )}
+                                    </span>
+                                    {e.film_type && e.film_type !== 'unknown' && (
+                                      <span className="block text-muted-foreground">
+                                        膜类型：{e.film_type === 'freestanding' ? '自支撑膜'
+                                          : e.film_type === 'supported' ? '基底支撑膜' : '待核对'}
+                                      </span>
+                                    )}
                                   </span>
                                   <span className="flex shrink-0 items-center gap-1">
                                     {e.ald_smiles && e.amine_smiles && (
@@ -973,7 +1049,10 @@ export function LiteratureKnowledgeSection({
                                     {e.kind === 'film_outcome' && (
                                       <Button size="sm" variant="outline"
                                               className="h-6 px-1.5 text-[11px]"
-                                              title="加入 GNN 反馈队列（成膜结论）"
+                                              disabled={e.training_readiness?.eligible !== true}
+                                              title={e.training_readiness?.eligible
+                                                ? '加入 GNN 反馈队列（已核验并获准训练）'
+                                                : (e.training_readiness?.messages?.join('；') || '完成原文与训练资格审核后可用')}
                                               onClick={() => void toGnn(e)}>
                                         GNN反馈
                                       </Button>

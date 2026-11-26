@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import logging
+import csv
+from functools import lru_cache
 
 try:
     from src import runtime_config
@@ -28,8 +30,16 @@ _pair_set: set | None = None
 _load_failed = False
 
 
+@lru_cache(maxsize=16384)
+def _molecule_key(smiles: str) -> str:
+    """只规范化集合身份，不改变传给模型的结构或特征。"""
+    from rdkit import Chem
+    molecule = Chem.MolFromSmiles(smiles) if smiles else None
+    return Chem.MolToSmiles(molecule, canonical=True, isomericSmiles=True) if molecule else smiles
+
+
 def _key(ald_smiles: str, amine_smiles: str) -> str:
-    return f"{ald_smiles}\t{amine_smiles}"
+    return f"{_molecule_key(ald_smiles)}\t{_molecule_key(amine_smiles)}"
 
 
 def load_pair_set() -> set | None:
@@ -44,18 +54,15 @@ def load_pair_set() -> set | None:
             _load_failed = True
             return None
         out: set = set()
-        with open(PAIR_POOL_CSV, encoding="utf-8-sig") as f:
-            header = None
-            for line in f:
-                cols = line.rstrip("\n").split(",")
-                if header is None:
-                    header = {c: i for i, c in enumerate(cols)}
-                    continue
-                a = (header.get("aldehyde_smiles"), header.get("amine_smiles"))
-                if a[0] is None or a[1] is None:
-                    _load_failed = True
-                    return None
-                out.add(_key(cols[a[0]], cols[a[1]]))
+        with open(PAIR_POOL_CSV, encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            if not {"aldehyde_smiles", "amine_smiles"}.issubset(reader.fieldnames or []):
+                _load_failed = True
+                return None
+            for row in reader:
+                ald, amine = row.get("aldehyde_smiles"), row.get("amine_smiles")
+                if ald and amine:
+                    out.add(_key(ald, amine))
         _pair_set = out
         logger.info("训练组合池加载完成：%d 对", len(out))
         return out

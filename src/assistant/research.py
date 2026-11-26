@@ -27,15 +27,15 @@ import re
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Generator, Iterator
 
 try:
     from src import runtime_config
 except ImportError:  # pragma: no cover
     import runtime_config  # type: ignore
 
-from . import llm_bridge, registry, verify
-from .loop import _sanitize_for_plain, _stream_text
+from . import evidence, llm_bridge, registry, verify
+from .loop import _stream_text, _tool_event_pair
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +50,19 @@ _SESSION_REPORT_RE = re.compile(r"^sessrpt_[0-9a-f]{12}_v\d+$")
 _MAX_EVIDENCE_CHARS = 6000  # 写报告时每类证据注入上限
 _MAX_DIGEST_CHARS = 15000   # 会话报告：对话摘要注入上限（近期消息优先）
 
-# 研究模式工具白名单（只读，无写操作确认流）
+# 本地范围使用不会回退在线索引的读工具。GraphRAG 的部分索引可请求在线 embedding。
+LOCAL_RESEARCH_TOOLS = (
+    "search_literature_fulltext", "read_literature_pdf_pages",
+    "search_literature_experiments", "read_literature_experiment", "lit_graph",
+    "read_experiment_records", "read_experiment_record", "read_diary",
+    "list_favorites", "list_prediction_history",
+)
+WEB_RESEARCH_TOOLS = {"web_search", "fetch_page"}
 RESEARCH_TOOLS = (
-    "query_graphrag", "read_experiment_records", "read_experiment_record",
+    *LOCAL_RESEARCH_TOOLS, "query_graphrag",
     "predict_film", "get_monomer_props", "cas_resolve", "lookup_paper_doi",
     "web_search", "academic_search", "fetch_page",
-    "list_favorites", "list_prediction_history", "get_daily_brief",
+    "get_daily_brief",
 )
 
 _PLAN_PROMPT = (
@@ -75,8 +82,8 @@ _EXEC_PROMPT = (
     "- 证据已足够、可以小结：{{\"done\": \"本步小结（含关键发现，"
     "引用时给出 CAS/DOI/URL）\"}}\n\n"
     "可用工具：\n{tools}\n\n"
-    "工具结果会以用户消息回填。优先学术源（academic_search）与本地"
-    "证据（query_graphrag / read_experiment_records）；每步最多 "
+    "工具结果会以用户消息回填。优先检索本地独立实验与文献正文，"
+    "按事件与物理页码回读；使用当前工具表中列出的检索来源。每步最多 "
     f"{STEP_TOOL_BUDGET} 轮。"
 )
 
@@ -264,10 +271,7 @@ def _execute_step(index: int, step: dict, tools: set[str],
                       "details": {}, "is_error": True}
         else:
             result = registry.execute(name, args)
-        yield {"type": "tool_call", "name": name, "args": args}
-        yield {"type": "tool_result", "name": name,
-               "summary": registry.summary_of(result),
-               "is_error": bool(result.get("is_error"))}
+        yield from _tool_event_pair(name, args, result)
         yield {"type": "_result", "result": result}  # 内部事件：主循环收集
         work += [{"role": "assistant", "content": text},
                  {"role": "user", "content":
@@ -362,7 +366,8 @@ def _report_path(report_id: str) -> Path:
 def save_report(report_id: str, question: str, title: str,
                 markdown: str, refs: list[dict],
                 allow_web: bool = True, session_id: str | None = None,
-                version: int | None = None) -> dict:
+                version: int | None = None, local_only: bool = False,
+                evidence_sources: list[dict] | None = None) -> dict:
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     rec = {
         "report_id": report_id,
@@ -377,6 +382,10 @@ def save_report(report_id: str, question: str, title: str,
     }
     if version is not None:
         rec["version"] = version
+    if local_only:
+        rec["local_only"] = True
+    if evidence_sources:
+        rec["evidence"] = evidence_sources
     _report_path(report_id).write_text(
         json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
     return rec
@@ -522,6 +531,16 @@ def report_to_docx(report: dict) -> bytes:
             doc.add_paragraph(
                 f"[{i}] {ref.get('title') or '（无标题）'}" + suffix,
                 style="List Number")
+    if report.get("evidence"):
+        doc.add_heading("本地证据定位", level=1)
+        for source in report["evidence"]:
+            location = f"文献 #{source['paper_id']}"
+            if source.get('kind') == 'pdf_page':
+                location += (f" · {source.get('filename') or source['file_id']}"
+                             f" · PDF 第 {source['pdf_page']} 页（{source['file_id']}）")
+            else:
+                location += f" · 实验 {source['event_id']}"
+            doc.add_paragraph(location, style="List Bullet")
     from io import BytesIO
     buf = BytesIO()
     doc.save(buf)
@@ -575,7 +594,8 @@ def attachment_evidence(metas: list[dict] | None) -> tuple[str, list[dict]]:
 
 def run_research(question: str, allow_web: bool = True,
                  session_id: str | None = None,
-                 attachments: list[dict] | None = None) -> Iterator[dict]:
+                 attachments: list[dict] | None = None,
+                 local_only: bool = False) -> Iterator[dict]:
     """深度研究主入口（生成器，SSE 事件流）。LLM 未配置先抛 error 事件。
 
     session_id（v1.7.0）：报告落盘时关联会话；会话综合报告（一对话一报告）
@@ -599,6 +619,10 @@ def run_research(question: str, allow_web: bool = True,
                           "model 后再使用深度研究。"}
         return
     tools = available_research_tools()
+    if local_only:
+        tools.intersection_update(LOCAL_RESEARCH_TOOLS)
+    elif not allow_web:
+        tools.difference_update(WEB_RESEARCH_TOOLS)
 
     # v1.8.1：会话内深度研究先落用户提问（此前只渲染前端本地，刷新即丢）
     if session_id:
@@ -638,29 +662,25 @@ def run_research(question: str, allow_web: bool = True,
             if ev.get("type") == "_result":
                 all_results.append(ev["result"])
                 continue
-            if session_id and ev.get("type") in ("tool_call", "tool_result",
-                                                 "critic_note"):
+            if ev.get("type") in ("tool_call", "tool_result", "critic_note"):
                 tool_events.append(ev)
             yield ev
 
     # 3. 批判补搜（缺口 ≤1 轮，最多补 2 个缺口）
     gaps = _critic_gaps(plan)
-    for g in gaps[:2]:
+    fallback = next((name for name in ("web_search", "academic_search", "search_literature_fulltext")
+                     if name in tools), "")
+    for g in gaps[:2] if fallback else ():
         q = g.get("query") or ""
         if not q:
             continue
         yield {"type": "critic_note", "text": f"发现证据缺口，补搜：{q}"}
-        name = "web_search" if "web_search" in tools else "academic_search"
-        result = registry.execute(name, {"query": q})
+        args = {"query": q}
+        result = registry.execute(fallback, args)
         all_results.append(result)
-        ev_call = {"type": "tool_call", "name": name, "args": {"query": q}}
-        ev_result = {"type": "tool_result", "name": name,
-                     "summary": registry.summary_of(result),
-                     "is_error": bool(result.get("is_error"))}
-        if session_id:
-            tool_events.extend([ev_call, ev_result])
-        yield ev_call
-        yield ev_result
+        for event in _tool_event_pair(fallback, args, result):
+            tool_events.append(event)
+            yield event
 
     # 4. 撰写报告（含引用核验打回）
     work = [
@@ -675,15 +695,16 @@ def run_research(question: str, allow_web: bool = True,
         yield {"type": "error", "message": "报告生成失败（LLM 无响应），"
                                            "请重试。"}
         return
-    report_md = normalize_markdown_links(text.strip())
-    yield from loop_verified_stream(work, report_md, all_results)
+    report_md = yield from loop_verified_stream(work, text.strip(), all_results)
 
     # 5. 落盘
     title = _title_from_markdown(report_md, question)
     refs = _collect_report_refs(all_results)
     rid = _new_id()
-    save_report(rid, question, title, report_md, refs, allow_web=allow_web,
-                session_id=session_id)
+    sources = evidence.unique_evidence(source for event in tool_events
+                                       for source in event.get('evidence', ()))
+    save_report(rid, question, title, report_md, refs, allow_web=allow_web and not local_only,
+                session_id=session_id, local_only=local_only, evidence_sources=sources)
     if session_id:
         # v1.8.1：研究正文（报告全文 + 检索过程）落会话，替换此前的
         # 「仅标记消息」——修复刷新/切换会话后聊天内容丢失。
@@ -691,8 +712,9 @@ def run_research(question: str, allow_web: bool = True,
             from . import sessions as sessions_module
             sessions_module.append_message(
                 session_id, "assistant",
-                f"深度研究完成：《{title}》（报告 ID: {rid}）\n\n{report_md}",
-                tool_events=tool_events)
+                report_md,
+                tool_events=[*tool_events, {"type": "research_report", "report_id": rid,
+                                           "title": title}])
         except Exception as exc:  # pragma: no cover
             logger.warning("研究完成消息落会话失败（已跳过）: %s", exc)
     yield {"type": "report", "report_id": rid, "title": title,
@@ -701,10 +723,18 @@ def run_research(question: str, allow_web: bool = True,
 
 
 def loop_verified_stream(work: list[dict], text: str,
-                         results: list[dict]) -> Iterator[dict]:
-    """引用核验 + 流式（复用 loop._emit_verified，事件兼容）。"""
+                         results: list[dict]) -> Generator[dict, None, str]:
+    """核验后统一渲染、存档与导出的规范正文。"""
     from .loop import _emit_verified
-    yield from _emit_verified(work, text, results)
+    parts = []
+    for event in _emit_verified(work, normalize_markdown_links(text), results):
+        if event['type'] == 'token':
+            parts.append(event['text'])
+        else:
+            yield event
+    markdown = normalize_markdown_links(''.join(parts))
+    yield from _stream_text(markdown)
+    return markdown
 
 
 # ---------------------------------------------------------------- 会话综合报告（v1.7.0）
@@ -859,22 +889,27 @@ def build_session_report(session: dict, hint: str | None = None) -> Iterator[dic
     if text is None:
         yield {"type": "error", "message": "报告生成失败（LLM 无响应），请重试。"}
         return
-    report_md = normalize_markdown_links(text.strip())
-
     # 引用核验：对话 + 既有报告中的引用均为「已核实」来源
     ref_results = _conversation_ref_results(session, sub_reports)
     if prev_data:
         ref_results.append({"text": prev_data.get("markdown") or "",
                             "details": {}})
-    yield from loop_verified_stream(work, report_md, ref_results)
+    report_md = yield from loop_verified_stream(work, text.strip(), ref_results)
 
     version = base_version + 1
     report_id = _session_report_id(sid, version)
     title = _title_from_markdown(report_md, session.get("title") or "会话报告")
     refs = _collect_refs_from_results(ref_results)
+    sources = evidence.unique_evidence([
+        *(source for message in session.get('messages', [])
+          for event in message.get('tool_events', [])
+          for source in event.get('evidence', ())),
+        *(source for report in [prev_data or {}, *sub_reports]
+          for source in report.get('evidence', ())),
+    ])
     save_report(report_id, question=(hint or "会话综合报告"), title=title,
                 markdown=report_md, refs=refs, allow_web=True,
-                session_id=sid, version=version)
+                session_id=sid, version=version, evidence_sources=sources)
     pointer = {"report_id": report_id, "version": version, "updated_at": _now()}
     try:
         sessions_module.update_meta(sid, report=pointer)

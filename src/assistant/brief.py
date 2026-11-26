@@ -4,6 +4,8 @@
 新建/更新的实验记录、DFT 计算任务、新收藏、新录入文献（literature_intake
 流水）；LLM 已配置时以 ming 人格生成一段 ≤150 字中文点评与"明日建议"
 （失败/未配置时 commentary 为 None，只返回结构化数据，绝不阻塞）。
+v2.2.0.1：实验记录另按**实验进展**分三段输出（records_by_progress）——
+进行中（running）不记结果，那段只报"做到哪一步"；既有字段与语义不变。
 
 提醒（list_nudges）：同一收藏（favorite_id）下正式实验记录按时间倒序
 连续命中"失败语义"（宽松集合，见 is_failure_record）≥2 次即命中；
@@ -56,8 +58,33 @@ NUDGE_THRESHOLD = 2
 
 _OUTCOME_ZH = {"film": "成膜", "partial": "部分成膜", "failed": "失败"}
 
+# ---------------------------------------------------------------------------
+# v2.2.0.1 日报口径：按「实验进展」分三段，进行中的实验**不报结果**
+# ---------------------------------------------------------------------------
+# 由来：实验记录新规则「进行中（progress=running）不记结果」——写盘边界把 outcome
+# 归一为空串（见 src/records/store.py）。日报若仍按 outcome 汇报**所有**当日记录，
+# 就会把库里的「running + 有结果」老记录当成"成膜/失败"报出来，语义冲突。
+# 故日报按进展分三段（running / finished / xrd_done，与 store.PROGRESS_VALUES 同序）：
+# 只有 finished（实验结束）与 xrd_done（XRD 已完成）才带结果；进行中段只报
+# 「做到哪一步」（单体组 / 实验编号 / 已做步骤 / 附件数 / 创建或更新日期）。
+#
+# 向后兼容：records_created / records_updated 等既有字段与语义**一律不变**
+# （前端 DailyBriefCard 与既有测试依赖），records_by_progress 是纯增量新字段。
+PROGRESS_ORDER = ("running", "finished", "xrd_done")
+
+# 进展中文名兜底（与 records.store.PROGRESS_LABELS 同源；store 可读时以 store 为准）
+_PROGRESS_ZH = {
+    "running": "实验进行中",
+    "finished": "实验结束",
+    "xrd_done": "XRD 已完成",
+}
+
+# 明细里「新建 / 更新」的中文标记（change 字段取值 created / updated）
+_CHANGE_ZH = {"created": "新建", "updated": "更新"}
+
 _COMMENTARY_MAX_TOKENS = 500
 _MISTAKE_SNIPPET = 120
+_STEP_SNIPPET = 120
 
 
 def _today() -> str:
@@ -199,7 +226,14 @@ def _records_with_mtime() -> list[tuple[dict, str]]:
     return out
 
 
-def _record_brief_item(rec: dict, with_summary: bool = True) -> dict:
+def _record_brief_item(rec: dict, with_summary: bool = True, *,
+                       progress: str = "", change: str = "",
+                       change_date: str = "") -> dict:
+    """结果段（实验结束 / XRD 已完成）与既有 records_created/updated 的明细条目。
+
+    既有调用（不带 progress/change）产出的字段集**保持原样不变**——前端与既有
+    测试依赖；分段明细才追加 progress / progress_zh / change / change_date。
+    """
     outcome = str(rec.get("outcome") or "")
     item = {
         "record_id": rec.get("record_id"),
@@ -215,7 +249,193 @@ def _record_brief_item(rec: dict, with_summary: bool = True) -> dict:
     }
     if with_summary:
         item["self_summary"] = _cut(rec.get("self_summary") or "", 200)
+    if progress:
+        item["progress"] = progress
+        item["progress_zh"] = progress_label(progress)
+    if change:
+        item["change"] = change
+    if change_date:
+        item["change_date"] = change_date
     return item
+
+
+# ---------------------------------------------------------------------------
+# 按进展分段的明细条目（v2.2.0.1）
+# ---------------------------------------------------------------------------
+
+def _progress_labels() -> dict[str, str]:
+    """进展中文名：优先 records.store.PROGRESS_LABELS（单一事实源），否则本地兜底。"""
+    labels = dict(_PROGRESS_ZH)
+    try:
+        store_labels = getattr(_rec_store(), "PROGRESS_LABELS", None)
+        if isinstance(store_labels, dict):
+            for key, value in store_labels.items():
+                if str(key).strip() and str(value).strip():
+                    labels[str(key)] = str(value)
+    except Exception:  # pragma: no cover - 取不到就用兜底，绝不影响日报
+        pass
+    return labels
+
+
+def record_progress(rec: dict) -> str:
+    """记录的实验进展：running / finished / xrd_done。
+
+    取值已由 store._normalize_record 归一；这里再兜一层 —— 缺失/异常值按 running
+    （与 store.DEFAULT_PROGRESS 同口径：库里录入的都是进行中的实验）。
+    """
+    value = str(rec.get("progress") or "").strip()
+    return value if value in PROGRESS_ORDER else PROGRESS_ORDER[0]
+
+
+def progress_label(progress: object) -> str:
+    """进展中文名（实验进行中 / 实验结束 / XRD 已完成）；未知值原样返回。"""
+    value = str(progress or "").strip()
+    return _progress_labels().get(value, value)
+
+
+def _last_step(rec: dict) -> dict | None:
+    """时间线**最后一条**有内容的步骤（进行中记录"已做到哪一步"）。
+
+    倒序找第一条 time_label / description 非空的条目；都没有返回 None
+    （调用方省略该字段，而不是编一个空字符串）。
+    """
+    entries = rec.get("timeline")
+    for entry in reversed(entries if isinstance(entries, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        label = str(entry.get("time_label") or "").strip()
+        desc = str(entry.get("description") or "").strip()
+        if not label and not desc:
+            continue
+        text = f"{label}：{desc}" if label and desc else (desc or label)
+        return {
+            "time_label": label,
+            "description": _cut(desc, _STEP_SNIPPET),
+            "text": _cut(text, _STEP_SNIPPET + 40),
+        }
+    return None
+
+
+def _attachment_count(rec: dict) -> int:
+    """附件数（时间线条目附件 + 记录级附件），按元数据条数计。"""
+    total = 0
+    top = rec.get("attachments")
+    if isinstance(top, list):
+        total += sum(1 for m in top if isinstance(m, dict))
+    for entry in rec.get("timeline") or []:
+        if not isinstance(entry, dict):
+            continue
+        metas = entry.get("attachments")
+        if isinstance(metas, list):
+            total += sum(1 for m in metas if isinstance(m, dict))
+    return total
+
+
+def _running_brief_item(rec: dict, change: str = "created",
+                        change_date: str = "") -> dict:
+    """进行中（running）记录的日报明细：**不含任何结果字段**。
+
+    v2.2.0.1「进行中不记结果」在日报侧的落地：这里**不产出** outcome /
+    outcome_zh / self_summary —— 即使库里是「running + 有结果」的老记录
+    （读取路径不追溯清理），日报也只报"做到哪一步"：
+    实验编号、单体组、已做步骤（时间线最后一条）、附件数、创建/更新日期。
+    取不到的字段（如无时间线时）整个键省略。
+    """
+    item = {
+        "record_id": rec.get("record_id"),
+        "experiment_no": rec.get("experiment_no") or "",
+        "monomers": _record_label(rec),
+        "progress": record_progress(rec),
+        "progress_zh": progress_label(record_progress(rec)),
+        "status": rec.get("status") or "final",
+        "change": change,
+        "experiment_date": rec.get("experiment_date") or rec.get("date") or "",
+        "date": rec.get("date") or "",
+        "date_source": rec.get("date_source") or "",
+        "attachment_count": _attachment_count(rec),
+    }
+    if change_date:
+        item["change_date"] = change_date
+    step = _last_step(rec)
+    if step:
+        item["last_step"] = step
+    return item
+
+
+def _progress_segment(progress: str, items: list[dict]) -> dict:
+    """一段（一个进展）的分段结构：计数 + 明细（明细按 新建 → 更新、record_id 排序）。"""
+    ordered = sorted(
+        items,
+        key=lambda i: (0 if str(i.get("change") or "") == "created" else 1,
+                       str(i.get("record_id") or "")),
+    )
+    return {
+        "progress": progress,
+        "label": progress_label(progress),
+        "count": len(ordered),
+        "created_count": sum(1 for i in ordered
+                             if str(i.get("change") or "") == "created"),
+        "updated_count": sum(1 for i in ordered
+                             if str(i.get("change") or "") == "updated"),
+        "items": ordered,
+    }
+
+
+def _item_text(item: dict) -> str:
+    """单条记录的一句话明细（分段文本与 LLM 点评共用）。
+
+    进行中条目的 outcome_zh / self_summary 键本就不存在 → 这里自然不渲染结果；
+    实验结束 / XRD 已完成条目照常带「结果：成膜 / 部分成膜 / 失败」。
+    """
+    inner: list[str] = []
+    monomers = str(item.get("monomers") or "")
+    if monomers:
+        inner.append(monomers)
+    if item.get("experiment_no"):
+        inner.append(f"实验编号 {item['experiment_no']}")
+    outcome_zh = str(item.get("outcome_zh") or "")
+    if outcome_zh:
+        inner.append(f"结果：{outcome_zh}")
+    step = item.get("last_step")
+    if isinstance(step, dict) and step.get("text"):
+        inner.append(f"已做到：{step['text']}")
+    count = item.get("attachment_count")
+    if isinstance(count, int) and count > 0:
+        inner.append(f"附件 {count} 个")
+    change = _CHANGE_ZH.get(str(item.get("change") or ""), "")
+    if change and item.get("change_date"):
+        inner.append(f"{change} {item['change_date']}")
+    line = f"{item.get('record_id')}（{'，'.join(inner)}）"
+    summary = str(item.get("self_summary") or "")
+    if summary:
+        line += f" 自我总结：{summary}"
+    return line
+
+
+def progress_blocks(data: dict, *, include_empty: bool = False,
+                    item_limit: int = 10) -> list[tuple[str, list[str]]]:
+    """records_by_progress → [(标题, 明细行), ...]，标题形如「实验进行中 2 条」。
+
+    助手工具文本与 LLM 点评事实清单共用这一个渲染口径（防止两处漂移）。
+    include_empty=False 时跳过 0 条的分段；item_limit 限制单段明细条数。
+    """
+    segments = data.get("records_by_progress")
+    blocks: list[tuple[str, list[str]]] = []
+    for progress in PROGRESS_ORDER:
+        seg = segments.get(progress) if isinstance(segments, dict) else None
+        if not isinstance(seg, dict):
+            seg = _progress_segment(progress, [])
+        items = [i for i in (seg.get("items") or []) if isinstance(i, dict)]
+        try:
+            count = int(seg.get("count"))
+        except (TypeError, ValueError):
+            count = len(items)
+        if count <= 0 and not items and not include_empty:
+            continue
+        label = str(seg.get("label") or progress_label(progress))
+        blocks.append((f"{label} {count} 条",
+                       [_item_text(i) for i in items[:item_limit]]))
+    return blocks
 
 
 # ---------------------------------------------------------------------------
@@ -231,18 +451,44 @@ def build_daily_brief(date: str | None = None,
     records_updated_count / records_updated[] / dft_count /
     dft_best_e_bind_kcal / favorites_count / favorites[] /
     literature_count / literature[] / commentary。
+
+    v2.2.0.1 增量（既有字段与语义不变）：records_by_progress —— 当日的实验记录
+    （新建 + 更新）按实验进展分三段，形如
+    {"running": {count, created_count, updated_count, items[]}, "finished": {...},
+     "xrd_done": {...}}；进行中段的明细**不含任何结果字段**（见
+    _running_brief_item），只有 finished / xrd_done 段带 outcome/outcome_zh。
     """
     target = (date or "").strip() or _today()
 
     # --- 实验记录：当日新建（date 字段）/ 当日更新（mtime，排除当日新建） ---
+    # 同一次遍历里顺带按进展分段（v2.2.0.1），保证两套结构口径一致。
     created: list[dict] = []
     updated: list[dict] = []
+    by_progress: dict[str, list[dict]] = {p: [] for p in PROGRESS_ORDER}
     for rec, mdate in _records_with_mtime():
         rdate = str(rec.get("date") or "")
+        progress = record_progress(rec)
         if rdate == target:
             created.append(_record_brief_item(rec))
+            if progress == PROGRESS_ORDER[0]:      # 进行中：不记结果
+                by_progress[progress].append(
+                    _running_brief_item(rec, "created", target))
+            else:
+                by_progress[progress].append(_record_brief_item(
+                    rec, progress=progress, change="created", change_date=target))
         elif mdate == target:
             updated.append(_record_brief_item(rec, with_summary=False))
+            if progress == PROGRESS_ORDER[0]:
+                by_progress[progress].append(
+                    _running_brief_item(rec, "updated", target))
+            else:
+                by_progress[progress].append(_record_brief_item(
+                    rec, with_summary=False, progress=progress,
+                    change="updated", change_date=target))
+
+    records_by_progress = {
+        p: _progress_segment(p, by_progress[p]) for p in PROGRESS_ORDER
+    }
 
     # --- DFT：当日完成任务数 + 最佳结合能（e_bind_kcal 最小 = 结合最强） ---
     dft_count = 0
@@ -292,6 +538,8 @@ def build_daily_brief(date: str | None = None,
         "records_created": created,
         "records_updated_count": len(updated),
         "records_updated": updated,
+        # v2.2.0.1 增量：按实验进展分段（进行中段无结果字段）
+        "records_by_progress": records_by_progress,
         "dft_count": dft_count,
         "dft_best_e_bind_kcal": dft_best,
         "favorites_count": len(favorites),
@@ -307,17 +555,19 @@ def build_daily_brief(date: str | None = None,
 
 
 def _commentary_prompt(data: dict) -> str:
-    """把结构化日报压成供 LLM 点评的事实清单（不含任何编造素材）。"""
+    """把结构化日报压成供 LLM 点评的事实清单（不含任何编造素材）。
+
+    v2.2.0.1：事实清单同样按进展分段，进行中的记录**只说做到哪一步、不给结果**
+    —— 免得点评把库里「running + 有结果」的老数据当结论复述出来。
+    """
     lines = [f"日期：{data['date']}"]
     lines.append(
         f"新建实验记录 {data['records_created_count']} 条"
         + ("：" if data["records_created"] else "。")
     )
-    for r in data["records_created"][:10]:
-        bit = f"- {r['monomers']}（{r['outcome_zh']}"
-        if r.get("self_summary"):
-            bit += f"，自我总结：{r['self_summary']}"
-        lines.append(bit + "）")
+    for title, item_lines in progress_blocks(data):
+        lines.append(f"【{title}】")
+        lines.extend(f"- {line}" for line in item_lines)
     if data["records_updated_count"]:
         lines.append(f"更新历史记录 {data['records_updated_count']} 条。")
     if data["dft_count"]:

@@ -10,6 +10,7 @@ import Records from '@/pages/Records';
 import Diary from '@/pages/Diary';
 import Iterate from '@/pages/Iterate';
 import Assistant from '@/pages/Assistant';
+import Knowledge from '@/pages/Knowledge';
 import Reading from '@/pages/Reading';
 import Mine from '@/pages/Mine';
 import Settings from '@/pages/Settings';
@@ -32,6 +33,7 @@ export default function App() {
           <Route path="/diary" element={<Diary />} />
           <Route path="/iterate" element={<Iterate />} />
           <Route path="/assistant" element={<Assistant />} />
+          <Route path="/knowledge" element={<Knowledge />} />
           <Route path="/reading" element={<Reading />} />
           <Route path="/mine" element={<Mine />} />
           <Route path="/settings" element={<Settings />} />

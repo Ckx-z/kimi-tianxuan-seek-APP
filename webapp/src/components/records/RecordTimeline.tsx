@@ -1,14 +1,15 @@
 /**
- * 实验记录时间线（右栏 3/5）
+ * 实验记录时间线
  * - 记录卡列表：日期/单体对/结果徽章（成膜紫/部分金/失败灰）/实验进展徽章/
  *   编号/条件摘要
  * - 预测快照 vs 实际结果对比（有 prediction_snapshot 时）
  * - 每卡操作：草稿「继续编辑」；正式记录「编辑」（全字段整体修改）；
  *   「放大」共享详情 Dialog（内含编辑入口）；「删除」AlertDialog 确认后 DELETE
- * - 顶部：刷新按钮 + 记录数 + 「只看选中收藏」过滤开关 + 实验进展筛选
+ * - 顶部：刷新、记录数、收藏和实验进展筛选
  *   （全部/实验进行中/实验结束/XRD 已完成，经后端 progress 参数筛选）
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import { Loader2, Maximize2, FileDown, Pencil, RefreshCw, Trash2 } from 'lucide-react';
 import {
@@ -31,9 +32,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Switch } from '@/components/ui/switch';
 import RecordDetailDialog from './RecordDetailDialog';
 import RecordEditDialog from './RecordEditDialog';
+import RecordLinks from './RecordLinks';
 import {
   CONDITION_LABELS,
   OUTCOME_META,
@@ -52,7 +53,9 @@ const OUTCOME_DOT: Record<string, string> = {
   failed: 'border-muted-foreground/70 bg-muted-foreground/70',
   '': 'border-muted-foreground/40 bg-background',
 };
-import { deleteRecord, exportRecordWord, type RecordItem } from './api';
+import { deleteRecord, exportRecordWord, getRecord, type FavoriteItem, type RecordItem } from './api';
+
+const ALL_FAVORITES = '__all_favorites__';
 
 /** 条件摘要：拼接非空条件键值 */
 function conditionsSummary(rec: RecordItem): string {
@@ -93,11 +96,9 @@ export interface RecordTimelineProps {
   loading: boolean;
   /** 后端不可用（降级提示） */
   backendDown: boolean;
-  /** 「只看选中收藏」开关状态（受控） */
-  onlySelected: boolean;
-  onOnlySelectedChange: (on: boolean) => void;
-  /** 当前选中收藏 id（仅用于提示文案） */
-  favoriteId: string;
+  favorites: FavoriteItem[];
+  favoriteFilter: string;
+  onFavoriteFilterChange: (id: string) => void;
   /** 实验进展筛选（受控）：全部 / 实验进行中 / 实验结束 / XRD 已完成 */
   progressFilter: string;
   onProgressFilterChange: (value: string) => void;
@@ -109,15 +110,17 @@ export default function RecordTimeline({
   records,
   loading,
   backendDown,
-  onlySelected,
-  onOnlySelectedChange,
-  favoriteId,
+  favorites,
+  favoriteFilter,
+  onFavoriteFilterChange,
   progressFilter,
   onProgressFilterChange,
   onRefresh,
 }: RecordTimelineProps) {
   /** 放大详情的记录 */
   const [detailRec, setDetailRec] = useState<RecordItem | null>(null);
+  const [params, setParams] = useSearchParams();
+  const targetRecordId = params.get('record_id')?.trim();
   /** 编辑中的记录（草稿继续编辑 / 正式记录整体修改共用 RecordEditDialog） */
   const [editingRec, setEditingRec] = useState<RecordItem | null>(null);
   /** 待删除确认的记录 */
@@ -125,6 +128,24 @@ export default function RecordTimeline({
   const [deleting, setDeleting] = useState(false);
   /** Word 导出中的记录 id（下载中态） */
   const [exportingId, setExportingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDetailRec(null);
+    if (!targetRecordId) return;
+    let active = true;
+    void getRecord(targetRecordId).then((record) => {
+      if (active) setDetailRec(record);
+    }).catch(() => { /* 请求层显示错误 */ });
+    return () => { active = false; };
+  }, [targetRecordId]);
+
+  const closeDetail = () => {
+    setDetailRec(null);
+    if (!targetRecordId) return;
+    const next = new URLSearchParams(params);
+    next.delete('record_id');
+    setParams(next, { replace: true });
+  };
 
   /** 导出 Word（失败提示由 api 封装弹出） */
   const handleExport = async (rec: RecordItem) => {
@@ -156,7 +177,7 @@ export default function RecordTimeline({
 
   /** 从详情对话框进入编辑：先关详情，编辑保存后统一刷新 */
   const handleEditFromDetail = (rec: RecordItem) => {
-    setDetailRec(null);
+    closeDetail();
     setEditingRec(rec);
   };
 
@@ -166,7 +187,7 @@ export default function RecordTimeline({
       <div className="flex flex-wrap items-center gap-3">
         <h2 className="text-lg font-semibold text-foreground">记录时间线</h2>
         <Badge variant="secondary">{records.length} 条记录</Badge>
-        <div className="ml-auto flex items-center gap-3">
+        <div className="ml-auto flex flex-wrap items-center gap-3">
           {/* 实验进展筛选（服务端筛选：/api/records?progress=...） */}
           <div className="flex items-center gap-2">
             <Label htmlFor="progress-filter" className="text-sm text-muted-foreground">
@@ -187,15 +208,18 @@ export default function RecordTimeline({
             </Select>
           </div>
           <div className="flex items-center gap-2">
-            <Switch
-              id="only-selected"
-              checked={onlySelected}
-              onCheckedChange={onOnlySelectedChange}
-              disabled={!favoriteId}
-            />
-            <Label htmlFor="only-selected" className="text-sm text-muted-foreground">
-              只看选中收藏
-            </Label>
+            <Label htmlFor="favorite-filter" className="text-sm text-muted-foreground">收藏</Label>
+            <Select value={favoriteFilter || ALL_FAVORITES} onValueChange={(id) => onFavoriteFilterChange(id === ALL_FAVORITES ? '' : id)}>
+              <SelectTrigger id="favorite-filter" className="h-8 w-40 max-w-full text-sm">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL_FAVORITES}>全部收藏</SelectItem>
+                {favorites.map((favorite) => (
+                  <SelectItem key={favorite.id} value={favorite.id}>{pairLabel(favorite)}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
           <Button variant="outline" size="sm" onClick={onRefresh} disabled={loading}>
             {loading ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-1.5 h-4 w-4" />}
@@ -207,7 +231,7 @@ export default function RecordTimeline({
       {/* 后端未连接降级提示（不白屏） */}
       {backendDown && (
         <div className="rounded-xl border border-dashed border-gold/50 bg-gold-muted p-8 text-center text-sm text-muted-foreground">
-          后端未连接，无法加载实验记录。请确认 FastAPI 服务已启动（http://localhost:8000）后点击「刷新」。
+          后端暂未连接。请点击「刷新」重试。
         </div>
       )}
 
@@ -221,7 +245,7 @@ export default function RecordTimeline({
       {/* 空态 */}
       {!backendDown && !loading && records.length === 0 && (
         <div className="rounded-xl border border-dashed border-border bg-card p-12 text-center text-muted-foreground">
-          {onlySelected && favoriteId ? '该收藏下暂无实验记录' : '暂无实验记录，在左侧录入第一条吧'}
+          {favoriteFilter || progressFilter !== PROGRESS_FILTER_ALL ? '没有符合筛选条件的实验记录' : '还没有实验记录。可在上方新建。'}
         </div>
       )}
 
@@ -317,6 +341,8 @@ export default function RecordTimeline({
                     </span>
                   </div>
                   <p className="mt-2 line-clamp-2 text-sm text-muted-foreground">{conditionsSummary(rec)}</p>
+                  {/* 讨论关联 chip（v2.2.0.2）：老记录无这些字段 ⇒ 整块不渲染 */}
+                  <RecordLinks rec={rec} variant="card" />
                   <PredictionCompare rec={rec} />
                 </div>
               </li>
@@ -328,7 +354,7 @@ export default function RecordTimeline({
       {/* 放大详情 Dialog（共享组件，内含「编辑」入口） */}
       <RecordDetailDialog
         rec={detailRec}
-        onClose={() => setDetailRec(null)}
+        onClose={closeDetail}
         onChanged={(updated) => {
           setDetailRec(updated);
           onRefresh();

@@ -11,12 +11,14 @@ user_data_root/literature/（见 src/literature/figures.py）。
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import re
 from datetime import datetime
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
 from ..schemas import (FigureCaptionBatchRequest, FigureCaptionRequest,
@@ -55,6 +57,27 @@ def _figures():
 def _knowledge():
     from literature import knowledge
     return knowledge
+
+
+def _training_readiness_view(k, entry, related):
+    gate = k.training_readiness(entry, related_entries=related)
+    labels = {
+        "training_not_requested": "尚未申请用于训练", "not_film_outcome": "不是成膜结果条目",
+        "human_review_required": "需要人工核验原文", "reviewer_required": "缺少审核人",
+        "experiment_event_id_required": "需要明确对应一次实验",
+        "source_file_required": "缺少原文文件", "source_sha256_required": "缺少原文件校验信息",
+        "source_page_required": "缺少原文页码", "source_quote_required": "缺少原文依据句",
+        "explicit_outcome_required": "成膜结果尚未明确",
+        "outcome_label_inconsistent": "明确结果与历史标签不一致",
+        "reported_fact_required": "需要原文报告的实验结果",
+        "valid_monomer_structures_required": "单体结构需要核对",
+        "experiment_conditions_required": "需要关联已核准的实验条件",
+        "identity_review_required": "实验中使用的单体身份尚未核准",
+        "field_review_required": "部分字段尚未核准",
+    }
+    return {**gate, "messages": [labels.get(reason,
+        "同一实验的条件、结构或结果存在冲突" if reason.startswith("conflicting_")
+        else "相关条件或证据尚需审核") for reason in gate["reasons"]]}
 
 
 def _llm_extract():
@@ -236,7 +259,7 @@ def paper_detail(paper_id: str):
     entry = t.resolve_entry(paper_id)
     if entry is None:
         raise HTTPException(404, f"文献不存在: {paper_id}")
-    return {
+    result = {
         "paper_id": str(paper_id),
         "title": str(entry.get("title") or ""),
         "authors": entry.get("authors") or [],
@@ -249,6 +272,11 @@ def paper_detail(paper_id: str):
         "source": str(entry.get("source") or ""),
         "added_at": str(entry.get("added_at") or ""),
     }
+    from src.literature.identity_views import policy_summary
+    policy = policy_summary(paper_id)
+    if policy is not None:
+        result['identity_policy'] = policy
+    return result
 
 
 @router.patch("/papers/{paper_id}")
@@ -665,12 +693,58 @@ async def parse_paper(paper_id: str,
       候选图暂存并随响应返回 `figures`，前端勾选后调
       `POST /{paper_id}/figures/import` 正式入文献图谱；
     - PDF 无文本层（扫描件）→ 422 并提示；单文件 ≤20MB。
+
+    v2.2.0.1（真实故障修复）：本端点此前虽是 `async def`，函数体里却全是
+    **同步阻塞**调用（LLM 提取 `urllib.urlopen(timeout=300)`、PyMuPDF 文本
+    抽取、抽图渲染、元数据回填）——一次解析会把 uvicorn 事件循环堵死最长
+    300 秒，期间**所有**其它请求（含前端 `/api/health` 健康检查）全部超时，
+    界面显示「后端未连接」（实测：解析期间 health 响应 7.8s，20s 解析直接
+    15s 超时）。现在只把「请求体读取」留在事件循环侧，其余同步逻辑交给
+    `asyncio.to_thread(_parse_core, ...)`；返回值 / 状态码 / 异常路径不变。
+    """
+    # 请求体读取（`UploadFile.read` 是协程）必须留在事件循环侧
+    incoming = list(files or [])
+    if file is not None:
+        incoming.append(file)
+    uploaded: list[tuple[str, bytes]] = []
+    for idx, f in enumerate(incoming):
+        filename = (f.filename or "").strip() or f"document{idx + 1}.pdf"
+        uploaded.append((filename, await f.read()))
+    # 其余全部同步逻辑（含 HTTPException 的抛出）在工作线程执行。
+    # 用 asyncio.to_thread 而非 run_in_threadpool：前者走 asyncio 默认执行器，
+    # 与 Starlette 同步端点所用的 anyio 线程池相互独立，长时间解析不会挤占
+    # 其它同步端点的线程额度。
+    return await asyncio.to_thread(
+        _parse_core, paper_id, uploaded,
+        text=text, with_meta=with_meta, auto_backfill=auto_backfill,
+        use_stored=use_stored, file_ids=file_ids, store_files=store_files,
+        extract_figures=extract_figures)
+
+
+def _parse_core(paper_id: str, uploaded: list[tuple[str, bytes]], *,
+                text: str | None, with_meta: bool, auto_backfill: bool,
+                use_stored: bool, file_ids: str | None, store_files: bool,
+                extract_figures: bool) -> dict:
+    """`parse_paper` 的全部同步逻辑（在工作线程里跑，内部不得出现 await）。
+
+    `uploaded` = 事件循环侧已读完的 (filename, bytes)，顺序与请求一致。
     """
     r = _resolver()
     if r.resolve_paper(paper_id) is None:
         raise HTTPException(404, f"文献不存在: {paper_id}")
     att = _attachments()
     ext = _llm_extract()
+
+    # New material is an independent, unreviewed snapshot. It cannot inherit an
+    # existing main/SI pairing merely by being uploaded to the same paper ID.
+    from src.literature.identity_policy import load_ledger, paper_policy
+    ledger = load_ledger()
+    selection_policy = paper_policy(paper_id, ledger=ledger) if ledger is not None else None
+    if selection_policy is not None:
+        if uploaded and (use_stored or file_ids or len(uploaded) > 1):
+            raise HTTPException(409, '新增附件尚未登记正文/SI配套，请分别归档并核对版本后再合并解析。')
+        if (uploaded or (text or '').strip()) and not selection_policy['automatic_selection_allowed']:
+            raise HTTPException(409, '该文献身份或版本尚未裁决，请先完成归属与版本登记；原件仍可查看。')
 
     # ---------- 取材：解析目标（filename, role, label, text） ----------
     targets: list[dict] = []
@@ -679,10 +753,6 @@ async def parse_paper(paper_id: str,
     save_errors: list[dict] = []
     pending: list[dict] = []          # 新上传（内存，无论是否留存都参与解析）
 
-    incoming = list(files or [])
-    if file is not None:
-        incoming.append(file)
-
     def _role_for(idx: int) -> str:
         existing = att.list_pdfs(paper_id)
         has_main = any(i.get("role") == "main" for i in existing)
@@ -690,10 +760,8 @@ async def parse_paper(paper_id: str,
             return "main"
         return "si"
 
-    # 1) 新上传文件：校验 → （可选）留存到附件库 → 进内存待解析
-    for idx, f in enumerate(incoming):
-        filename = (f.filename or "").strip() or f"document{idx + 1}.pdf"
-        data = await f.read()
+    # 1) 新上传文件（字节已在事件循环侧读完）：校验 →（可选）留存 → 待解析
+    for idx, (filename, data) in enumerate(uploaded):
         if not data:
             raise HTTPException(400, f"上传文件为空：{filename}")
         if len(data) > MAX_PARSE_PDF_BYTES:
@@ -713,12 +781,13 @@ async def parse_paper(paper_id: str,
     # 2) 已存附件（use_stored / file_ids 显式指定；无新输入时自动复用）
     use_ids = [x.strip() for x in (file_ids or "").split(",") if x.strip()]
     want_stored = bool(use_stored or use_ids
-                       or (not incoming and not (text or "").strip()))
+                       or (not uploaded and not (text or "").strip()))
     si_n = 0
     if want_stored:
-        stored = att.list_pdfs(paper_id)
-        if use_ids:
-            stored = [i for i in stored if i.get("file_id") in set(use_ids)]
+        try:
+            stored, source_policy = att.evidence_files(paper_id, use_ids or None)
+        except att.AttachmentError as exc:
+            raise HTTPException(409, f'正文/SI版本选择未通过：{exc}') from exc
         stored.sort(key=lambda i: (0 if i.get("role") == "main" else 1,
                                    str(i.get("uploaded_at") or "")))
         for item in stored:
@@ -741,7 +810,12 @@ async def parse_paper(paper_id: str,
             targets.append({"filename": item.get("filename"),
                             "role": item.get("role") or "main",
                             "label": label, "text": body, "pages": pages,
-                            "path": path})
+                            "path": path,
+                            "file_id": item.get('file_id'),
+                            "source_sha256": item.get('sha256') or (
+                                hashlib.sha256(path.read_bytes()).hexdigest()
+                                if selection_policy is not None else None),
+                            "identity_policy": source_policy})
 
     # 3) 新上传文件（内存直读）→ 解析目标
     for item in pending:
@@ -759,7 +833,10 @@ async def parse_paper(paper_id: str,
             label = f"[SI {si_n} {item['filename']}]"
         targets.append({"filename": item["filename"], "role": item["role"],
                         "label": label, "text": body, "pages": pages,
-                        "data": item["data"]})
+                        "data": item["data"],
+                        "source_sha256": hashlib.sha256(item['data']).hexdigest(),
+                        "identity_policy": selection_policy,
+                        "version_pairing_reviewed": False})
 
     # 4) 粘贴的全文文本
     body_text = (text or "").strip()
@@ -882,6 +959,18 @@ async def parse_paper(paper_id: str,
             except Exception as exc:  # 回填失败不影响解析结果
                 logger.warning("元数据自动回填失败（已跳过）: %s", exc)
                 result["auto_backfill"] = {"error": f"{type(exc).__name__}: {exc}"}
+    if selection_policy is not None:
+        result['identity_policy'] = selection_policy
+        result['scientific_claims_reviewed'] = False
+        result['training_eligible'] = False
+        for source, target in zip(result['sources'], targets):
+            source.update({k: target[k] for k in ('file_id', 'source_sha256') if target.get(k)})
+            source['scientific_claims_reviewed'] = False
+            source['version_pairing_reviewed'] = bool(
+                target.get('file_id') and
+                selection_policy['preferred_evidence'].get('selection_status') == 'verified_pair' and
+                any(ref['file_id'] == target['file_id'] and ref['sha256'] == target.get('source_sha256')
+                    for ref in selection_policy['preferred_evidence'].get('files', [])))
     return {"paper_id": paper_id, **result}
 
 
@@ -892,6 +981,7 @@ def add_entries(paper_id: str, req: LiteratureEntriesBatch):
     if r.resolve_paper(paper_id) is None:
         raise HTTPException(404, f"文献不存在: {paper_id}")
     k = _knowledge()
+    existing_ids = {e["entry_id"] for e in k.list_entries(paper_id=paper_id)}
     try:
         entries = k.add_entries(paper_id, req.entries)
     except ValueError as exc:
@@ -899,12 +989,23 @@ def add_entries(paper_id: str, req: LiteratureEntriesBatch):
     # 入图（组级同步；失败不阻塞入库：条目 graph_indexed=false，可重试）
     try:
         from literature import graph_ingest
-        n_synced = graph_ingest.sync_groups(entries)
+        sync_report = graph_ingest.sync_groups_report(entries)
+        synced_ids = set(sync_report["synced_entry_ids"])
+        graph_errors = sync_report["failed_groups"]
+        n_synced = sync_report["group_count"]
+        k.mark_graph_indexed_many(list(synced_ids), True)
+        failed_ids = [e["entry_id"] for error in graph_errors
+                      for e in k.list_entries(paper_id=error.get("paper_id"))
+                      if str(e.get("group_id")) == str(error.get("group_id"))]
+        if failed_ids:
+            k.mark_graph_indexed_many(failed_ids, False)
         for e in entries:
-            k.mark_graph_indexed(e["entry_id"], True)
+            indexed = e["entry_id"] in synced_ids
+            e["graph_indexed"] = indexed
     except Exception as exc:  # pragma: no cover
         logger.warning("条目入图失败（已入库，可重试）: %s", exc)
         n_synced = 0
+        graph_errors = [{"error": f"{type(exc).__name__}: {exc}"}]
     # 向量化（off/失败跳过，不阻塞）
     try:
         from literature import embedding
@@ -912,8 +1013,12 @@ def add_entries(paper_id: str, req: LiteratureEntriesBatch):
     except Exception as exc:  # pragma: no cover
         logger.warning("条目向量化失败（已入库）: %s", exc)
         n_vec = 0
+    created_count = len({e["entry_id"] for e in entries} - existing_ids)
     return {"entries": entries, "count": len(entries),
-            "graph_synced": n_synced, "embedded": n_vec}
+            "created_count": created_count,
+            "existing_count": len(entries) - created_count,
+            "graph_synced": n_synced, "graph_errors": graph_errors,
+            "embedded": n_vec}
 
 
 @router.get("/{paper_id}/entries")
@@ -921,6 +1026,7 @@ def paper_entries(paper_id: str):
     """某文献的条目（按 group_id 分组）。"""
     k = _knowledge()
     entries = k.list_entries(paper_id=paper_id)
+    entries = [{**e, "training_readiness": _training_readiness_view(k, e, entries)} for e in entries]
     return {"entries": entries, "count": len(entries),
             "groups": k.group_by(entries)}
 
@@ -991,6 +1097,10 @@ def entry_to_gnn_feedback(entry_id: str):
         raise HTTPException(404, f"条目不存在: {entry_id}")
     if rec.get("kind") != "film_outcome":
         raise HTTPException(400, "仅 film_outcome 条目可转入 GNN 反馈")
+    readiness = _training_readiness_view(
+        k, rec, k.list_entries(paper_id=str(rec.get("paper_id") or "")))
+    if not readiness["eligible"]:
+        raise HTTPException(409, "条目尚未获准训练：" + "；".join(readiness["messages"]))
     try:
         from src.predictor import gnn_feedback
     except ImportError:  # pragma: no cover
@@ -1004,6 +1114,42 @@ def entry_to_gnn_feedback(entry_id: str):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return fb
+
+
+@router.get("/entries/{entry_id}/training-readiness")
+def entry_training_readiness(entry_id: str):
+    """只读审核资格；入库 confirmed 不代表已核验或获准训练。"""
+    k = _knowledge()
+    rec = k.get_entry(entry_id)
+    if rec is None:
+        raise HTTPException(404, f"条目不存在: {entry_id}")
+    return {"entry_id": entry_id, **_training_readiness_view(
+        k, rec, k.list_entries(paper_id=str(rec.get("paper_id") or "")))}
+
+
+@router.get("/evidence/search")
+def search_literature_evidence(
+        q: str = Query(..., min_length=1, max_length=2000),
+        paper_id: str | None = None, experiment_event_id: str | None = None,
+        include_unreviewed: bool = False, top_k: int = Query(5, ge=1, le=20)):
+    """按实验读取完整知识证据；未核验内容只能作为明确标记的线索。"""
+    from literature import evidence_search
+    return evidence_search.search_evidence(
+        q, paper_id=paper_id, experiment_event_id=experiment_event_id,
+        include_unreviewed=include_unreviewed, top_k=top_k)
+
+
+@router.get("/evidence/experiment/{paper_id}/{experiment_event_id:path}")
+def read_literature_experiment_evidence(
+        paper_id: str, experiment_event_id: str,
+        event_namespace: str | None = Query(None, pattern="^(event|legacy)$")):
+    """回取同一事件的完整配方、结果、证据定位和冲突，避免摘要拼配方。"""
+    from literature import evidence_search
+    result = evidence_search.read_experiment_evidence(
+        paper_id, experiment_event_id, event_namespace=event_namespace)
+    if result.get("found") is False:
+        raise HTTPException(404, "未找到该实验事件，或组号对应多个事件；请使用明确事件 ID")
+    return result
 
 
 @router.post("/entries/{entry_id}/to-dft")

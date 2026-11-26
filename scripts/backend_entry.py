@@ -10,6 +10,7 @@ frozen 模式下先 bootstrap 可写用户目录（%APPDATA%/COF-Film-Recommend�
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import shutil
 import sys
 from pathlib import Path
@@ -55,4 +56,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

@@ -259,6 +259,32 @@ def delete_pdf(file_id: str) -> bool:
         return True
 
 
+def evidence_files(paper_id: str, file_ids: list[str] | None = None,
+                   purpose: str = 'candidate') -> tuple[list[dict], dict | None]:
+    """Resolve an exact evidence edition; absence of a ledger keeps legacy use.
+
+    With a ledger, every selected path is checked against its recorded hash.
+    Unknown or cross-paper IDs are errors rather than silently ignored inputs.
+    """
+    pid = str(paper_id or '').strip()
+    items = list_pdfs(pid)
+    from . import identity_policy
+    ledger = identity_policy.load_ledger()
+    if ledger is None:
+        if file_ids:
+            wanted = {str(fid) for fid in file_ids}
+            items = [row for row in items if row.get('file_id') in wanted]
+        return items, None
+    material = [{**row, 'path': str(_path_of(pid, row['file_id'], row.get('filename') or ''))}
+                for row in items]
+    try:
+        selected = identity_policy.select_evidence_files(pid, material,
+            explicit_file_ids=file_ids, purpose=purpose, ledger=ledger)
+        return selected, identity_policy.paper_policy(pid, ledger=ledger)
+    except identity_policy.IdentityPolicyError as exc:
+        raise AttachmentError(str(exc)) from exc
+
+
 def combined_text(paper_id: str, file_ids: list[str] | None = None,
                   max_chars: int = 400000) -> dict:
     """按「主文在前、SI 在后」拼接附件全文，供解析入库。
@@ -267,10 +293,7 @@ def combined_text(paper_id: str, file_ids: list[str] | None = None,
           "text": 拼接后全文（带分隔标记）, "scanned": [疑似扫描件的文件名]}
     """
     pid = str(paper_id or "").strip()
-    items = list_pdfs(pid)
-    if file_ids:
-        wanted = {str(f) for f in file_ids}
-        items = [i for i in items if i.get("file_id") in wanted]
+    items, policy = evidence_files(pid, file_ids)
     items.sort(key=lambda i: (0 if i.get("role") == "main" else 1,
                               str(i.get("uploaded_at") or "")))
     parts: list[str] = []
@@ -299,14 +322,22 @@ def combined_text(paper_id: str, file_ids: list[str] | None = None,
             text = text[:max(0, max_chars - total)]
         parts.append(marker + text)
         total += len(text)
-        sources.append({
+        source = {
             "file_id": item.get("file_id"),
             "filename": item.get("filename"),
             "role": role,
             "pages": pages,
             "chars": len(text.strip()),
-        })
+        }
+        if policy is not None:
+            source['sha256'] = item.get('sha256') or hashlib.sha256(path.read_bytes()).hexdigest()
+            source['work_id'] = policy['work_id']
+            source['publication_status'] = policy['publication_status']
+            source['scientific_claims_reviewed'] = False
+        sources.append(source)
         if total >= max_chars:
             break
-    return {"sources": sources,
-            "text": "".join(parts).strip(), "scanned": scanned}
+    result = {"sources": sources, "text": "".join(parts).strip(), "scanned": scanned}
+    if policy is not None:
+        result['identity_policy'] = policy
+    return result

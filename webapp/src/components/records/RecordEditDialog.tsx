@@ -3,6 +3,9 @@
  * - mode="draft"：底部两键「保存草稿」（宽松校验）/「转为正式记录」（编号必填 + 结果三选）
  * - mode="final"：正式记录全字段修改（编号 / 结果 / 条件 / 备注 / 自我总结 / 失误 / 流程时间线），
  *   底部一键「保存修改」，保持必填校验（experiment_no、outcome），后端走 final 完整校验
+ * - v2.2.0.1 表单联动「进行中不记结果」：实验进展选「实验进行中」时实验结果整组禁用、
+ *   提交空串（后端 create/update 同样按 running 归一兜底）；原本存有结果时给出
+ *   「保存后会被清空」的显式提示，不静默丢数据；进行中时结果不必填（否则改不了）。
  * - 内嵌实验过程时间线面板（ProcessPanel，受控模式）：流程文本与时间线随
  *   「保存草稿 / 保存修改 / 转为正式记录」一次提交，不再要求先点面板内的单独保存；
  *   保存失败时对话框保持打开、已填内容不丢（错误提示由 api 层弹出）
@@ -24,7 +27,15 @@ import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Textarea } from '@/components/ui/textarea';
 import ProcessPanel from './ProcessPanel';
 import { updateRecord, type RecordItem, type RecordProgress, type TimelineEntry } from './api';
-import { PROGRESS_OPTIONS, experimentTime } from './meta';
+import {
+  experimentTime,
+  OUTCOME_OPTIONS,
+  OUTCOME_RUNNING_HINT,
+  outcomeClearHint,
+  outcomeDisabled,
+  outcomeDiscardHint,
+  PROGRESS_OPTIONS,
+} from './meta';
 
 /** conditions 九键（与后端契约一致） */
 const CONDITION_FIELDS: { key: string; label: string }[] = [
@@ -78,6 +89,21 @@ export default function RecordEditDialog({ rec, mode, onClose, onSaved }: Record
     (rec.timeline || []).map((e) => ({ ...e, attachments: [...(e.attachments || [])] })),
   );
 
+  /**
+   * v2.2.0.1 联动「进行中不记结果」：
+   * - 进展为「实验进行中」→ 结果选择器整组禁用，保存时 outcome 提交空串；
+   * - 选中的取值保留在 state（切回「实验结束 / XRD 已完成」即恢复，不用重选）；
+   * - 若原本存有结果（旧数据 / 本次改动前选的），保存会清空它 → 显式提示，
+   *   不静默丢数据（切换进展的当下即出现，无需等保存）。
+   */
+  const outcomeLocked = outcomeDisabled(progress);
+  const storedOutcome = rec.outcome || '';
+  /** 保存后会丢掉的原值（进展为进行中 + 记录里本来有结果） */
+  const droppedStoredOutcome = outcomeLocked && !!storedOutcome;
+  /** 本次已选但不会写入的取值（与原本存的不同才提示，避免重复两句） */
+  const droppedPendingOutcome =
+    outcomeLocked && !!outcome && outcome !== storedOutcome;
+
   /** 上传附件前由 ProcessPanel 调用：先把当前流程/时间线静默落盘 */
   const ensureTimelineSaved = async (): Promise<RecordItem | null> => {
     try {
@@ -103,7 +129,9 @@ export default function RecordEditDialog({ rec, mode, onClose, onSaved }: Record
       toast.error(isDraft ? '转为正式记录前请填写实验编号（必填）' : '实验编号为必填项');
       return;
     }
-    if (finalize && !outcome) {
+    if (finalize && !outcomeLocked && !outcome) {
+      // v2.2.0.1：进展为「实验进行中」时结果不必填（后端同步豁免该必填校验）；
+      // 其余进展（实验结束 / XRD 已完成）仍要求选择结果。
       toast.error(
         isDraft
           ? '转为正式记录前请选择实验结果（成膜 / 部分成膜 / 失败）'
@@ -116,7 +144,8 @@ export default function RecordEditDialog({ rec, mode, onClose, onSaved }: Record
       await updateRecord(rec.record_id, {
         status: finalize ? 'final' : 'draft',
         experiment_no: experimentNo.trim(),
-        outcome,
+        // v2.2.0.1：进行中的实验不记结果 → 提交空串（后端按 running 归一兜底）
+        outcome: outcomeLocked ? '' : outcome,
         progress,
         strength: strength.trim(),
         operator: operator.trim(),
@@ -158,7 +187,7 @@ export default function RecordEditDialog({ rec, mode, onClose, onSaved }: Record
           <DialogDescription>
             {isDraft
               ? `实验时间 ${experimentTime(rec).date}｜草稿暂存中，可继续编辑后保存草稿，或转为正式记录`
-              : `实验时间 ${experimentTime(rec).date}｜正式记录：全部字段均可修改，保存时保持编号与结果必填校验`}
+              : `实验时间 ${experimentTime(rec).date}｜正式记录：全部字段均可修改，保存时保持编号必填；结果在「实验结束 / XRD 已完成」时必填（进行中不填结果）`}
           </DialogDescription>
         </DialogHeader>
 
@@ -180,23 +209,42 @@ export default function RecordEditDialog({ rec, mode, onClose, onSaved }: Record
             {noError && <p className="text-xs text-destructive">实验编号为必填项</p>}
           </div>
 
-          {/* 结果三选（草稿可留空，正式必填） */}
+          {/* 结果三选（草稿可留空，正式必填；v2.2.0.1：进行中整组禁用不可选） */}
           <div className="space-y-1.5">
-            <Label>实验结果{isDraft ? '（草稿可留空）' : ''}</Label>
-            <RadioGroup value={outcome} onValueChange={setOutcome} className="flex flex-wrap gap-4">
-              <div className="flex items-center gap-1.5">
-                <RadioGroupItem value="film" id="edit-outcome-film" />
-                <Label htmlFor="edit-outcome-film" className="font-normal">成膜</Label>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <RadioGroupItem value="partial" id="edit-outcome-partial" />
-                <Label htmlFor="edit-outcome-partial" className="font-normal">部分成膜</Label>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <RadioGroupItem value="failed" id="edit-outcome-failed" />
-                <Label htmlFor="edit-outcome-failed" className="font-normal">失败</Label>
-              </div>
+            <Label>
+              实验结果
+              {outcomeLocked ? '（实验进行中，不可填）' : isDraft ? '（草稿可留空）' : ''}
+            </Label>
+            <RadioGroup
+              value={outcomeLocked ? '' : outcome}
+              onValueChange={setOutcome}
+              disabled={outcomeLocked}
+              className={
+                outcomeLocked ? 'flex flex-wrap gap-4 opacity-60' : 'flex flex-wrap gap-4'
+              }
+            >
+              {OUTCOME_OPTIONS.map((opt) => (
+                <div key={opt.value} className="flex items-center gap-1.5">
+                  <RadioGroupItem
+                    value={opt.value}
+                    id={`edit-outcome-${opt.value}`}
+                    disabled={outcomeLocked}
+                  />
+                  <Label htmlFor={`edit-outcome-${opt.value}`} className="font-normal">
+                    {opt.label}
+                  </Label>
+                </div>
+              ))}
             </RadioGroup>
+            {outcomeLocked ? (
+              <p className="text-xs text-muted-foreground">— {OUTCOME_RUNNING_HINT}</p>
+            ) : null}
+            {droppedStoredOutcome ? (
+              <p className="text-xs text-destructive">{outcomeClearHint(storedOutcome)}</p>
+            ) : null}
+            {droppedPendingOutcome ? (
+              <p className="text-xs text-destructive">{outcomeDiscardHint(outcome)}</p>
+            ) : null}
           </div>
 
           {/* 实验进展三选一（与实验结果独立维度，单选互斥） */}

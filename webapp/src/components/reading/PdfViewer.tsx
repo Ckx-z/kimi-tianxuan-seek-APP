@@ -24,11 +24,13 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
 export function PdfViewer({
   src,
+  initialPage = 1,
   onSelectText,
   annotations = [],
   onCaptureRegion,
 }: {
   src: string;
+  initialPage?: number;
   /** 选中文本回调（含页码与归一化坐标，供批注自动填页码并画出高亮） */
   onSelectText?: (text: string, page: number, position: {
     x: number; y: number; w: number; h: number;
@@ -194,15 +196,19 @@ export function PdfViewer({
     let cancelled = false;
     setLoading(true);
     setError('');
-    docRef.current?.destroy();
+    setHint('');
     docRef.current = null;
-    pdfjs.getDocument({ url: src }).promise
+    const task = pdfjs.getDocument({ url: src });
+    task.promise
       .then(async (doc) => {
-        if (cancelled) { void doc.destroy(); return; }
+        if (cancelled) return;
         docRef.current = doc;
         setNumPages(doc.numPages);
-        setPage(1);
-        setPageInput('1');
+        const pageExists = initialPage >= 1 && initialPage <= doc.numPages;
+        const start = pageExists ? initialPage : 1;
+        setPage(start);
+        setPageInput(String(start));
+        if (!pageExists) setHint(`链接指定的第 ${initialPage} 页超出 PDF 页数，已打开第 1 页。`);
         setLoading(false);
         // v1.9.8 R2 增强：目录大纲（有则显示「目录」，点击跳页）
         try {
@@ -228,8 +234,12 @@ export function PdfViewer({
         setError(e instanceof Error ? e.message : 'PDF 载入失败');
         setLoading(false);
       });
-    return () => { cancelled = true; };
-  }, [src]);
+    return () => {
+      cancelled = true;
+      docRef.current = null;
+      void task.destroy().catch(() => { /* switching PDFs may already have cancelled its worker */ });
+    };
+  }, [src, initialPage]);
 
   // 渲染当前页（canvas + 文字层）
   const render = useCallback(async () => {

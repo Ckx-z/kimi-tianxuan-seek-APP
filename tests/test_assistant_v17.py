@@ -215,8 +215,9 @@ def test_question_report_linked_to_session(monkeypatch):
     assert roles_count(sess, "user") == 2  # 原会话提问 + 研究问题
     assert any("TFPT 能成膜吗" in (m.get("content") or "")
                for m in sess["messages"] if m["role"] == "user")
-    done_msg = next(m for m in sess["messages"]
-                    if "深度研究完成" in (m.get("content") or ""))
-    assert "单问报告" in done_msg["content"]  # 报告正文落会话
+    done_msg = next(m for m in sess["messages"] if any(
+        ev.get("report_id") == rep_ev["report_id"] for ev in m.get("tool_events", [])))
+    assert done_msg["content"] == rec["markdown"] == "".join(
+        ev["text"] for ev in events if ev["type"] == "token")
     # 单问报告会被会话综合报告收集
     assert research._question_reports_of(sid)[0]["report_id"] == rep_ev["report_id"]

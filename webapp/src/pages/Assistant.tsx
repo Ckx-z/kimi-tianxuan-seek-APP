@@ -9,14 +9,16 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { Bot, Camera, CheckCircle2, Circle, Eye, FilePlus2, FileText, Image as ImageIcon, Loader2, MessageSquarePlus, Microscope, Paperclip, Pencil, RefreshCw, Send, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
+import { Bot, Camera, CheckCircle2, Circle, Eye, FilePlus2, FileText, Image as ImageIcon, Loader2, MessageSquarePlus, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Paperclip, Pencil, RefreshCw, Send, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import notebookIllustration from '@/assets/illustrations/research-notebook.webp';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Skeleton } from '@/components/ui/skeleton';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import {
   Dialog,
   DialogContent,
@@ -37,6 +39,7 @@ import {
   ATTACHMENT_MAX_COUNT,
   type AssistantAttachmentMeta,
   type AssistantContext,
+  type AssistantEvidence,
   type AssistantSessionMeta,
   type AssistantStatus,
   type ResearchReportMeta,
@@ -44,12 +47,18 @@ import {
   type ToolEvent,
 } from '@/components/assistant/api';
 import { MessageBubble, type ChatMessageView } from '@/components/assistant/MessageBubble';
+import { EvidenceLinks } from '@/components/assistant/EvidenceLinks';
 import { DailyBriefCard } from '@/components/assistant/DailyBriefCard';
 import { NudgeBar } from '@/components/assistant/NudgeBar';
+import { AssistantMemoryCard } from '@/components/settings/AssistantMemoryCard';
 import { mdComponents, normalizeMarkdownLinks } from '@/lib/markdown';
 import { openExternal } from '@/lib/external';
 import { Resizer } from '@/components/ui/resizer';
 import { useResizableWidth } from '@/hooks/useResizableWidth';
+import { usePersistedCollapse } from '@/hooks/use-persisted-collapse';
+
+/** 会话列表收起后的窄条宽度（px；与 aside 的 md:w-[var(--sb-w)] 配合） */
+const SESSIONS_RAIL_WIDTH = 44;
 
 interface LocalMessage extends ChatMessageView {
   id: string;
@@ -94,6 +103,7 @@ export default function Assistant() {
 
   // ---------- 深度研究模式（v1.6.0 P1） ----------
   const [researchMode, setResearchMode] = useState(false);
+  const [researchScope, setResearchScope] = useState<'local' | 'academic' | 'web'>('academic');
   /** 研究计划卡（plan 事件后渲染，步骤逐步打勾） */
   const [researchPlan, setResearchPlan] = useState<{
     summary?: string;
@@ -102,6 +112,7 @@ export default function Assistant() {
   const [researchStepDone, setResearchStepDone] = useState<Record<number, boolean>>({});
   /** 研究报告列表弹窗 */
   const [reportsOpen, setReportsOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const [reports, setReports] = useState<ResearchReportMeta[]>([]);
   const [reportsLoading, setReportsLoading] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<ResearchReportMeta | null>(null);
@@ -119,6 +130,10 @@ export default function Assistant() {
   const [sessionReportError, setSessionReportError] = useState<string | null>(null);
   /** 报告结构化引用（v1.9.3：正文链接不可靠时用干净 refs 兜底） */
   const [sessionReportRefs, setSessionReportRefs] = useState<ResearchReportRef[]>([]);
+  const [sessionReportEvidence, setSessionReportEvidence] = useState<AssistantEvidence[]>([]);
+  const [reportPreviewId, setReportPreviewId] = useState<string | null>(null);
+  const [reportPreviewTitle, setReportPreviewTitle] = useState('');
+  const [reportPreviewLoading, setReportPreviewLoading] = useState(false);
 
   // v1.9.3 问题 4.3：会话列表与对话区宽度可拖拽（localStorage 持久化）
   const sidebar = useResizableWidth({
@@ -129,6 +144,12 @@ export default function Assistant() {
     storageKey: 'cof.assistant.chatWidth',
     defaultWidth: 0, min: 520, max: 1400, allowZero: true,
   });
+
+  // v2.20.1：会话列表栏整体收起/展开（localStorage 持久化）。
+  // 与拖拽调宽互不影响：收起时只是不消费 sidebar.width（且不渲染拖拽手柄），
+  // useResizableWidth 内部的宽度状态与 cof.assistant.sidebarWidth 均保持原值，
+  // 展开后立即恢复用户上次拖出的宽度。
+  const sessionList = usePersistedCollapse('cof.assistant.sessionsCollapsed');
 
   const openReports = useCallback(async () => {
     setReportsOpen(true);
@@ -143,7 +164,8 @@ export default function Assistant() {
   }, []);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const transferConsumedRef = useRef(false);
+  const transferConsumedRef = useRef<string | null>(null);
+  const sessionRequestRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
   // ---------- 数据加载 ----------
@@ -163,7 +185,7 @@ export default function Assistant() {
     try {
       const s = await assistantApi.status();
       setStatus(s);
-      if (s.enabled) refreshSessions();
+      void refreshSessions();
     } catch (e) {
       setStatus(null);
       setStatusError(
@@ -174,8 +196,7 @@ export default function Assistant() {
             : '状态检测失败',
       );
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshSessions]);
 
   useEffect(() => {
     checkStatus();
@@ -185,11 +206,13 @@ export default function Assistant() {
 
   // 切换会话：拉取历史消息
   const openSession = useCallback(async (sessionId: string) => {
+    const request = ++sessionRequestRef.current;
     setActiveId(sessionId);
     setCanRetry(false);
     setLoadingSession(true);
     try {
       const detail = await assistantApi.getSession(sessionId);
+      if (request !== sessionRequestRef.current) return;
       setActiveContext(detail.context as AssistantContext | undefined);
       // v1.7.0：同步一对话一报告指针（生成/更新按钮文案据此切换）
       setActiveReport(detail.report ?? null);
@@ -208,11 +231,22 @@ export default function Assistant() {
           })),
       );
     } catch {
-      setMessages([]);
+      if (request === sessionRequestRef.current) {
+        setActiveId(null);
+        setActiveContext(undefined);
+        setActiveReport(null);
+        setMessages([]);
+      }
     } finally {
-      setLoadingSession(false);
+      if (request === sessionRequestRef.current) setLoadingSession(false);
     }
   }, []);
+
+  const canReadSessions = status !== null;
+  useEffect(() => {
+    const sessionId = new URLSearchParams(location.search).get('session_id');
+    if (canReadSessions && sessionId && !location.state) void openSession(sessionId);
+  }, [canReadSessions, location.search, location.state, openSession]);
 
   // ---------- 流式发送 ----------
   const runStream = useCallback(
@@ -439,7 +473,8 @@ export default function Assistant() {
     try {
       const stream = await assistantApi.researchStream({
         question,
-        allow_web: true,
+        allow_web: researchScope === 'web',
+        local_only: researchScope === 'local',
         session_id: sessionId, // v1.7.0：报告计入该会话综合报告
         // v1.9.3（问题 4.2）：上传的文献/附件作为研究证据
         attachments: attachments?.length
@@ -505,7 +540,7 @@ export default function Assistant() {
       // v1.8.1：研究问答已落会话（后端持久化），刷新侧栏消息计数
       refreshSessions();
     }
-  }, [refreshSessions]);
+  }, [refreshSessions, researchScope]);
 
   const sendMessage = useCallback(
     async (raw: string) => {
@@ -518,7 +553,7 @@ export default function Assistant() {
       // v1.9.3（问题 4.2）：先上传附件，再带 upload_id 发起研究；
       // 允许「只传附件不打字」（自动用默认研究问题）。
       if (researchMode) {
-        let attMetas: AssistantAttachmentMeta[] = [];
+        const attMetas: AssistantAttachmentMeta[] = [];
         if (files.length > 0) {
           setUploading(true);
           try {
@@ -576,7 +611,7 @@ export default function Assistant() {
       }
 
       // 先上传附件（失败则中止本次发送，输入与附件保留在输入区）
-      let metas: AssistantAttachmentMeta[] = [];
+      const metas: AssistantAttachmentMeta[] = [];
       if (files.length > 0) {
         setUploading(true);
         try {
@@ -668,12 +703,11 @@ export default function Assistant() {
 
   // ---------- 转入：深度研究模式（v1.6.0 P2） / 方案迭代自动建会话 ----------
   useEffect(() => {
-    if (transferConsumedRef.current) return;
     const state = location.state as TransferState | null;
-    if (!state || !status?.enabled) return;
-    transferConsumedRef.current = true;
+    if (!state || !status?.enabled || transferConsumedRef.current === location.key) return;
+    transferConsumedRef.current = location.key;
     // 清空 state，避免刷新/返回重复触发
-    navigate(location.pathname, { replace: true, state: null });
+    navigate({ pathname: location.pathname, search: location.search }, { replace: true, state: null });
 
     // P2：提醒条「深度研究」转入 → 开启研究模式 + 预填问题（不自动发送）
     if (state.researchMode) {
@@ -684,7 +718,13 @@ export default function Assistant() {
       }
       return;
     }
-    if (!state.assistantContext) return;
+    if (!state.assistantContext) {
+      if (state.openingMessage?.trim()) {
+        setInput(state.openingMessage.trim());
+        inputRef.current?.focus();
+      }
+      return;
+    }
 
     const ctx = state.assistantContext;
     const opening = state.openingMessage?.trim() || '我想深入讨论这组单体的迭代建议';
@@ -713,8 +753,7 @@ export default function Assistant() {
         setCanRetry(true);
       }
     })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status]);
+  }, [location, navigate, refreshSessions, runStream, status?.enabled]);
 
   // ---------- 自动滚动到底部 ----------
   useEffect(() => {
@@ -775,6 +814,9 @@ export default function Assistant() {
     setSessionReportError(null);
     setSessionReportMd('');
     setSessionReportRefs([]);
+    setSessionReportEvidence([]);
+    setReportPreviewId(null);
+    setReportPreviewTitle('会话综合报告');
     setSessionReportOpen(true);
     let errored = false;
     try {
@@ -782,10 +824,8 @@ export default function Assistant() {
       for await (const sev of parseSseStream(stream)) {
         if (sev.type === 'token') {
           setSessionReportMd((md) => md + sev.text);
-        } else if (sev.type === 'critic_note') {
-          // 引用核验修正提示：追加到预览（简单追加一行）
-          setSessionReportMd((md) => md + `\n\n> ${sev.text}\n`);
         } else if (sev.type === 'report') {
+          setReportPreviewId(sev.report_id);
           if (sev.version) {
             setActiveReport({ report_id: sev.report_id, version: sev.version });
           }
@@ -795,6 +835,7 @@ export default function Assistant() {
             .then((rep) => {
               setSessionReportMd((md) => rep.markdown || md);
               setSessionReportRefs(rep.refs ?? []);
+              setSessionReportEvidence(rep.evidence ?? []);
             })
             .catch(() => {
               /* 落盘版拉取失败不影响已流式渲染的正文 */
@@ -819,20 +860,28 @@ export default function Assistant() {
   }, [activeId, sessionReportStreaming, streaming]);
 
   /** 查看已落盘的会话综合报告（v1.9.3：弹窗内链接一律走系统浏览器） */
-  const openSavedSessionReport = useCallback(async () => {
-    if (!activeReport || sessionReportStreaming || streaming) return;
+  const openSavedReport = useCallback(async (reportId: string) => {
+    if (sessionReportStreaming || streaming) return;
     setSessionReportError(null);
     setSessionReportMd('');
     setSessionReportRefs([]);
+    setSessionReportEvidence([]);
+    setReportPreviewId(reportId);
+    setReportPreviewTitle('研究报告');
+    setReportPreviewLoading(true);
     setSessionReportOpen(true);
     try {
-      const rep = await assistantApi.getResearchReport(activeReport.report_id);
+      const rep = await assistantApi.getResearchReport(reportId);
+      setReportPreviewTitle(rep.title || '研究报告');
       setSessionReportMd(rep.markdown || '');
       setSessionReportRefs(rep.refs ?? []);
+      setSessionReportEvidence(rep.evidence ?? []);
     } catch (e) {
       setSessionReportError(e instanceof Error ? e.message : '报告加载失败');
+    } finally {
+      setReportPreviewLoading(false);
     }
-  }, [activeReport, sessionReportStreaming, streaming]);
+  }, [sessionReportStreaming, streaming]);
 
   // ---------- 会话重命名（v1.5.4） ----------
   const [renameTarget, setRenameTarget] = useState<AssistantSessionMeta | null>(null);
@@ -891,29 +940,11 @@ export default function Assistant() {
       </div>
     );
   }
-  if (!status.enabled) {
-    return (
-      <CenteredState
-        icon={<Bot className="h-8 w-8 text-gold" />}
-        title="科研助手未启用"
-        desc={status.reason || '需要先在设置页配置 LLM（API Key / 模型）后才能使用科研助手。'}
-        action={
-          <Link to="/settings">
-            <Button className="bg-primary text-primary-foreground">
-              <SettingsIcon className="mr-2 h-4 w-4" />
-              去设置页配置 LLM
-            </Button>
-          </Link>
-        }
-      />
-    );
-  }
-
   // ---------- 主界面 ----------
   return (
     <div className="flex h-[calc(100dvh-4rem)] flex-col gap-4">
       {/* 页头 */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
           <h1 className="text-2xl font-semibold text-foreground">科研助手</h1>
           {ASSISTANT_MOCK && (
@@ -922,112 +953,156 @@ export default function Assistant() {
             </span>
           )}
         </div>
-        <Button
-          size="sm"
-          variant={researchMode ? 'default' : 'outline'}
-          onClick={() => !streaming && setResearchMode((v) => !v)}
-          disabled={streaming}
-          className="shrink-0"
-          title="深度研究：复杂问题走 计划→检索→批判→报告（联网+学术库）"
-        >
-          <Microscope className="mr-1.5 h-4 w-4" />
-          深度研究{researchMode ? '（开）' : ''}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => void openReports()}
-          className="shrink-0"
-        >
-          <FileText className="mr-1.5 h-4 w-4" />
-          研究报告
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={handleNewSession}
-          disabled={streaming || newSessionBusy}
-          className="shrink-0"
-        >
-          <MessageSquarePlus className="mr-1.5 h-4 w-4" />
-          {newSessionBusy ? '创建中…' : '新建会话'}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button size="sm" onClick={handleNewSession} disabled={!status.enabled || streaming || newSessionBusy}>
+            <MessageSquarePlus className="mr-1.5 h-4 w-4" />
+            {newSessionBusy ? '创建中…' : '新建会话'}
+          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button size="icon" variant="outline" aria-label="更多助手操作">
+                <MoreHorizontal className="h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => void openReports()}>研究报告</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setMemoryOpen(true)}>记忆与技能</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       </div>
+
+      {!status.enabled && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-4 py-2 text-sm">
+          <span>配置模型后可发起新对话和深度研究。历史会话与报告仍可查看。</span>
+          <Button asChild size="sm" variant="outline">
+            <Link to="/settings"><SettingsIcon className="h-4 w-4" />配置模型</Link>
+          </Button>
+        </div>
+      )}
 
       {/* V2.2 主动能力：今日科研日报卡 + 连续失败提醒条 */}
       <DailyBriefCard />
       <NudgeBar onPrefill={handleNudgePrefill} disabled={streaming} />
 
       <div className="flex min-h-0 flex-1 flex-col gap-4 md:flex-row md:gap-1">
-        {/* 左侧会话列表：窄屏时变为顶部横向滚动条；md 以上可拖拽调宽 */}
+        {/* 左侧会话列表：窄屏时变为顶部横向滚动条；md 以上可拖拽调宽。
+            v2.20.1：可整体收起——收起后只留一条窄条（md 竖向 / 窄屏横向各一个展开按钮），
+            此时不渲染拖拽手柄；宽度由 useResizableWidth 保留，展开即恢复上次拖出的宽度 */}
         <aside
-          style={{ '--sb-w': `${sidebar.width}px` } as React.CSSProperties}
+          id="assistant-session-list"
+          data-sessions-collapsed={sessionList.collapsed ? '1' : '0'}
+          style={{
+            '--sb-w': `${sessionList.collapsed ? SESSIONS_RAIL_WIDTH : sidebar.width}px`,
+          } as React.CSSProperties}
           className={cn(
             'flex shrink-0 gap-1.5 overflow-x-auto pb-1',
-            'md:w-[var(--sb-w)] md:flex-col md:overflow-y-auto md:overflow-x-hidden md:rounded-xl md:border md:border-border md:bg-card md:p-2 md:pb-2',
+            'transition-[width] duration-200 ease-out motion-reduce:transition-none',
+            sessionList.collapsed
+              ? 'md:w-[var(--sb-w)] md:flex-col md:overflow-hidden md:rounded-xl md:border md:border-border md:bg-card md:p-1'
+              : 'md:w-[var(--sb-w)] md:flex-col md:overflow-y-auto md:overflow-x-hidden md:rounded-xl md:border md:border-border md:bg-card md:p-2 md:pb-2',
           )}
         >
-          {sessions.length === 0 && (
-            <p className="hidden px-2 py-3 text-xs text-muted-foreground md:block">
-              暂无历史会话
-            </p>
-          )}
-          {sessions.map((s) => (
-            <div
-              key={s.session_id}
-              className="group relative shrink-0"
+          {sessionList.collapsed ? (
+            /* 收起态：窄条内的展开按钮（图标 + title + aria-expanded） */
+            <button
+              type="button"
+              onClick={() => sessionList.setCollapsed(false)}
+              aria-expanded={false}
+              aria-controls="assistant-session-list"
+              aria-label="展开会话列表"
+              title="展开会话列表"
+              className="flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gold md:h-9 md:w-9 md:px-0"
             >
-              <button
-                type="button"
-                onClick={() => s.session_id !== activeId && !streaming && openSession(s.session_id)}
-                className={cn(
-                  'w-full rounded-lg px-3 py-2 pr-14 text-left text-sm transition-colors',
-                  'max-w-40 truncate md:max-w-none',
-                  s.session_id === activeId
-                    ? 'bg-accent font-medium text-accent-foreground shadow-[inset_2px_0_0_0_hsl(var(--gold))]'
-                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
-                )}
-                title={s.title}
-              >
-                <span className="block truncate">{s.title || '未命名会话'}</span>
-                <span className="mt-0.5 hidden text-[11px] text-muted-foreground/70 md:block">
-                  {s.message_count} 条消息 · {(s.updated_at || '').slice(0, 10)}
+              <PanelLeftOpen className="h-4 w-4 shrink-0" />
+              <span className="md:hidden">展开会话列表</span>
+            </button>
+          ) : (
+            <>
+              {/* 列表头：md 以上显示「会话列表」小标题 + 收起按钮；窄屏只留图标按钮 */}
+              <div className="flex shrink-0 items-center gap-1 md:mb-1 md:w-full md:justify-between md:px-1">
+                <span className="hidden text-[11px] font-medium text-muted-foreground md:inline">
+                  会话列表
                 </span>
-              </button>
-              {/* 重命名入口（v1.5.4）：铅笔图标 → 弹窗改标题 */}
-              <button
-                type="button"
-                title="重命名会话"
-                aria-label="重命名会话"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setRenameTarget(s);
-                  setRenameValue(s.title || '');
-                }}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100"
-              >
-                <Pencil className="h-3.5 w-3.5" />
-              </button>
-              {/* 删除入口（v1.7.0）：✕ 图标 → 二次确认弹窗 */}
-              <button
-                type="button"
-                title="删除会话"
-                aria-label="删除会话"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!streaming) setPendingSessionDelete(s);
-                }}
-                className="absolute right-7 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100 focus:opacity-100"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))}
+                <button
+                  type="button"
+                  onClick={() => sessionList.setCollapsed(true)}
+                  aria-expanded
+                  aria-controls="assistant-session-list"
+                  aria-label="收起会话列表"
+                  title="收起会话列表"
+                  className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gold md:h-7 md:w-7"
+                >
+                  <PanelLeftClose className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {sessions.length === 0 && (
+                <p className="hidden px-2 py-3 text-xs text-muted-foreground md:block">
+                  暂无历史会话
+                </p>
+              )}
+              {sessions.map((s) => (
+                <div
+                  key={s.session_id}
+                  className="group relative shrink-0"
+                >
+                  <button
+                    type="button"
+                    onClick={() => s.session_id !== activeId && !streaming && openSession(s.session_id)}
+                    className={cn(
+                      'w-full rounded-lg px-3 py-2 pr-14 text-left text-sm transition-colors',
+                      'max-w-40 truncate md:max-w-none',
+                      s.session_id === activeId
+                        ? 'bg-accent font-medium text-accent-foreground shadow-[inset_2px_0_0_0_hsl(var(--gold))]'
+                        : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                    )}
+                    title={s.title}
+                  >
+                    <span className="block truncate">{s.title || '未命名会话'}</span>
+                    <span className="mt-0.5 hidden text-[11px] text-muted-foreground/70 md:block">
+                      {s.message_count} 条消息 · {(s.updated_at || '').slice(0, 10)}
+                    </span>
+                  </button>
+                  {/* 重命名入口（v1.5.4）：铅笔图标 → 弹窗改标题 */}
+                  <button
+                    type="button"
+                    title="重命名会话"
+                    aria-label="重命名会话"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setRenameTarget(s);
+                      setRenameValue(s.title || '');
+                    }}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  {/* 删除入口（v1.7.0）：✕ 图标 → 二次确认弹窗 */}
+                  <button
+                    type="button"
+                    title="删除会话"
+                    aria-label="删除会话"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!streaming) setPendingSessionDelete(s);
+                    }}
+                    className="absolute right-7 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100 focus:opacity-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </>
+          )}
         </aside>
 
-        {/* 会话列表 ↔ 对话区 分隔条（v1.9.3：拖动调宽，双击恢复默认） */}
-        <Resizer handleProps={sidebar.handleProps} dragging={sidebar.dragging}
-                 label="调整会话列表宽度" className="my-2" />
+        {/* 会话列表 ↔ 对话区 分隔条（v1.9.3：拖动调宽，双击恢复默认）
+            v2.20.1：列表收起时整个手柄不渲染，避免在窄条上误拖 */}
+        {!sessionList.collapsed && (
+          <Resizer handleProps={sidebar.handleProps} dragging={sidebar.dragging}
+                   label="调整会话列表宽度" className="my-2" />
+        )}
 
         {/* 右侧对话区：限高 + 内部滚动（同 dialog 90dvh 模式思路）
             v1.9.3：md 以上可拖右缘分隔条调整对话区宽度（双击恢复铺满） */}
@@ -1039,13 +1114,19 @@ export default function Assistant() {
             <div className="border-b border-gold/30 bg-gold-muted/40 px-4 py-2 text-xs text-muted-foreground">
               已关联上下文
               {activeContext.favorite_id ? `：收藏 ${activeContext.favorite_id}` : ''}
+              {activeContext.record_id && (
+                <Link className="ml-2 font-medium text-primary hover:underline"
+                      to={`/records?${new URLSearchParams({ record_id: activeContext.record_id })}`}>
+                  实验记录 {activeContext.record_id}
+                </Link>
+              )}
               {Array.isArray(activeContext.suggestion_ids) &&
                 ` · ${activeContext.suggestion_ids.length} 条迭代建议`}
             </div>
           )}
 
           {/* 一对话一报告工具栏（v1.7.0） */}
-          {activeId && (
+          {activeId && (activeReport || status.enabled) && (
             <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-2">
               <span className="truncate text-xs text-muted-foreground">
                 {activeReport
@@ -1057,7 +1138,7 @@ export default function Assistant() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => void openSavedSessionReport()}
+                    onClick={() => void openSavedReport(activeReport.report_id)}
                     disabled={sessionReportStreaming || streaming}
                     title="查看已生成的综合报告（含参考文献链接）"
                   >
@@ -1065,7 +1146,7 @@ export default function Assistant() {
                     查看报告
                   </Button>
                 )}
-                <Button
+                {status.enabled && <Button
                   size="sm"
                   variant="outline"
                   onClick={() => void generateSessionReport()}
@@ -1078,7 +1159,7 @@ export default function Assistant() {
                     : activeReport
                       ? '更新报告'
                       : '生成综合报告'}
-                </Button>
+                </Button>}
               </div>
             </div>
           )}
@@ -1114,14 +1195,19 @@ export default function Assistant() {
               </div>
             ) : messages.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-                <div className="flex h-12 w-12 items-center justify-center rounded-full gradient-royal">
-                  <Bot className="h-6 w-6 text-white" />
-                </div>
-                <p className="text-sm text-muted-foreground">
+                <img
+                  src={notebookIllustration}
+                  alt=""
+                  width={360}
+                  height={240}
+                  decoding="async"
+                  className="h-auto w-28 max-w-full shrink-0 sm:w-36"
+                />
+                {status.enabled ? <p className="text-sm text-muted-foreground">
                   我是你的 COF 成膜科研助手，可以结合收藏单体、实验记录与迭代建议一起分析。
                   <br />
                   在下方输入问题开始对话，或从「方案迭代」页一键转入。
-                </p>
+                </p> : <p className="text-sm text-muted-foreground">从会话列表选择一条历史对话。</p>}
               </div>
             ) : (
               messages.map((m) => (
@@ -1146,7 +1232,31 @@ export default function Assistant() {
           </div>
 
           {/* 输入区 */}
-          <div className="border-t border-border p-3">
+          {status.enabled && <div className="border-t border-border p-3">
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <div role="group" aria-label="提问模式" className="flex rounded-lg border border-border p-0.5">
+                <Button size="sm" variant={researchMode ? 'ghost' : 'secondary'} aria-pressed={!researchMode}
+                        disabled={streaming} onClick={() => setResearchMode(false)}>
+                  对话
+                </Button>
+                <Button size="sm" variant={researchMode ? 'secondary' : 'ghost'} aria-pressed={researchMode}
+                        disabled={streaming} onClick={() => setResearchMode(true)}>
+                  深度研究
+                </Button>
+              </div>
+              {researchMode && (
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  检索范围
+                  <select value={researchScope} disabled={streaming}
+                          onChange={(event) => setResearchScope(event.target.value as typeof researchScope)}
+                          className="h-8 rounded-md border border-border bg-card px-2 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                    <option value="local">本地资料</option>
+                    <option value="academic">本地与学术检索</option>
+                    <option value="web">本地、学术与网页</option>
+                  </select>
+                </label>
+              )}
+            </div>
             {/* 待发送附件 chips（可删除重传） */}
             {pendingFiles.length > 0 && (
               <div className="mb-2 flex flex-wrap gap-1.5">
@@ -1248,7 +1358,7 @@ export default function Assistant() {
             {uploading && (
               <p className="mt-1.5 text-xs text-muted-foreground">附件上传中…</p>
             )}
-          </div>
+          </div>}
         </section>
 
         {/* 对话区右缘分隔条（v1.9.3：拖动调整对话区宽度，双击恢复铺满） */}
@@ -1317,18 +1427,24 @@ export default function Assistant() {
         </DialogContent>
       </Dialog>
 
-      {/* 会话综合报告预览（v1.7.0：流式生成中可见，完成后可导出 Word） */}
+      <Dialog open={memoryOpen} onOpenChange={setMemoryOpen}>
+        <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
+          <DialogHeader><DialogTitle>记忆与技能</DialogTitle></DialogHeader>
+          <AssistantMemoryCard offline={false} />
+        </DialogContent>
+      </Dialog>
+
+      {/* 研究报告预览（会话综合报告可以流式生成）。 */}
       <Dialog open={sessionReportOpen} onOpenChange={(open) => !open && !sessionReportStreaming && setSessionReportOpen(false)}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>
-              会话综合报告
-              {activeReport ? `（v${activeReport.version}）` : ''}
-            </DialogTitle>
+            <DialogTitle>{reportPreviewTitle}</DialogTitle>
           </DialogHeader>
           <div className="max-h-[65vh] overflow-y-auto rounded-lg border border-border bg-muted/20 p-4">
             {sessionReportError ? (
               <p className="text-sm text-destructive">{sessionReportError}</p>
+            ) : reportPreviewLoading ? (
+              <Skeleton className="h-16 w-full" />
             ) : sessionReportMd ? (
               <div className="prose prose-sm max-w-none dark:prose-invert">
                 <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponents}>
@@ -1339,6 +1455,11 @@ export default function Assistant() {
               <p className="text-sm text-muted-foreground">
                 {sessionReportStreaming ? '正在整合对话内容…' : '报告为空'}
               </p>
+            )}
+            {sessionReportEvidence.length > 0 && (
+              <div className="mt-4 border-t border-border pt-3">
+                <EvidenceLinks sources={sessionReportEvidence} />
+              </div>
             )}
             {/* v1.9.3：结构化引用兜底（refs 里的 URL 始终干净，正文链接异常时也能点） */}
             {sessionReportRefs.length > 0 && (
@@ -1374,10 +1495,10 @@ export default function Assistant() {
               </div>
             )}
           </div>
-          {activeReport && (
+          {reportPreviewId && (
             <DialogFooter className="flex-row justify-between">
               <a
-                href={researchDocxUrl(activeReport.report_id)}
+                href={researchDocxUrl(reportPreviewId)}
                 className="inline-flex items-center gap-1 rounded border border-gold/40 px-2 py-1 text-xs text-gold hover:bg-gold/10"
                 title="下载 Word 版（含参考文献与 DOI）"
               >
@@ -1426,6 +1547,12 @@ export default function Assistant() {
                       {r.kind === 'session' ? ` · 会话报告 v${r.version ?? ''}` : ''}
                     </p>
                   </div>
+                  <Button size="sm" variant="outline" onClick={() => {
+                    setReportsOpen(false);
+                    void openSavedReport(r.report_id);
+                  }} disabled={streaming || sessionReportStreaming}>
+                    查看
+                  </Button>
                   <a
                     href={researchDocxUrl(r.report_id)}
                     className="inline-flex shrink-0 items-center gap-1 rounded border border-gold/40 px-2 py-1 text-xs text-gold hover:bg-gold/10"

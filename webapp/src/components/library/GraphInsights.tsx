@@ -77,7 +77,7 @@ export function GraphInsights() {
     }
   };
 
-  const pr = (analytics?.pagerank ?? {}) as { results?: RankRow[]; nodes?: number };
+  const pr = (analytics?.pagerank ?? {}) as { results?: RankRow[]; nodes?: number; used_edges?: string };
   const cm = (analytics?.communities ?? {}) as { count?: number; communities?: {
     community_id: number; size: number; papers: RankRow[] }[] };
   const br = (analytics?.bridges ?? {}) as { results?: RankRow[] };
@@ -91,7 +91,7 @@ export function GraphInsights() {
           <li key={`${r.paper_id}-${i}`} className="flex items-baseline gap-1 text-[11px]">
             <span className="text-muted-foreground">{i + 1}.</span>
             <span className="min-w-0 flex-1 truncate" title={r.title || r.paper_id}>
-              #{r.paper_id} {r.title || ''}
+              原ID #{r.paper_id} {r.title || ''}
             </span>
             <span className="shrink-0 text-muted-foreground">
               {typeof r.value === 'number' ? r.value.toFixed(4)
@@ -126,8 +126,13 @@ export function GraphInsights() {
         <CardContent className="space-y-2.5">
           <div>
             <p className="mb-0.5 flex items-center gap-1 text-[11px] font-medium">
-              <TrendingUp className="h-3 w-3" />被引权重 Top（PageRank，奖励被引）
+              <TrendingUp className="h-3 w-3" />{pr.used_edges === 'cites'
+                ? '引用网络中心性（PageRank）'
+                : '文献关系中心性（PageRank）'}
             </p>
+            {pr.used_edges?.startsWith('cites+similar_to') && (
+              <p className="mb-1 text-xs text-muted-foreground">暂无可用引用边，本排名基于相似关系。</p>
+            )}
             {renderList(pr.results?.slice(0, 5))}
           </div>
           <div>
@@ -141,7 +146,7 @@ export function GraphInsights() {
                     <span className="text-muted-foreground">簇{c.community_id + 1}</span>
                     <span className="ml-1">({c.size} 篇)</span>
                     <span className="ml-1 text-muted-foreground">
-                      {c.papers.slice(0, 3).map((p) => `#${p.paper_id}`).join(' / ')}
+                      {c.papers.slice(0, 3).map((p) => `原ID #${p.paper_id}`).join(' / ')}
                     </span>
                   </li>
                 ))}
@@ -194,7 +199,7 @@ export function GraphInsights() {
             </Button>
           </div>
           <p className="text-[10px] text-muted-foreground">
-            可用算子：neighbors / path / by_entity / by_metric / cites_of / top ——
+            查询参数使用原文献ID。可用算子：neighbors / path / by_entity / by_metric / cites_of / top ——
             **只读**，写操作会被拒绝；勾选「自然语言」后由模型翻译成上述算子（非法输出会被拒绝）。
           </p>
           <div className="flex flex-wrap gap-1">
@@ -217,7 +222,7 @@ export function GraphInsights() {
               {Array.isArray(result.papers as unknown) && (
                 <ul className="space-y-0.5">
                   {(result.papers as RankRow[]).map((p) => (
-                    <li key={p.paper_id} className="text-[11px]">#{p.paper_id} {p.title}</li>
+                    <li key={p.paper_id} className="text-[11px]">原ID #{p.paper_id} {p.title}</li>
                   ))}
                 </ul>
               )}
@@ -228,7 +233,7 @@ export function GraphInsights() {
                 <ul className="space-y-0.5">
                   {(result.results as RankRow[]).map((p, i) => (
                     <li key={`${p.paper_id}-${i}`} className="text-[11px]">
-                      #{p.paper_id} {p.title || ''}
+                      原ID #{p.paper_id} {p.title || ''}
                       {typeof p.value === 'number' ? ` · ${p.value.toFixed(4)}` : ''}
                     </li>
                   ))}
@@ -249,7 +254,7 @@ export function GraphInsights() {
                   {(result.metrics as { name: string; value: number; unit: string;
                     paper_id: string }[]).map((m, i) => (
                     <li key={i} className="text-[11px]">
-                      #{m.paper_id} {m.name} = {m.value} {m.unit}
+                      原ID #{m.paper_id} {m.name} = {m.value} {m.unit}
                     </li>
                   ))}
                 </ul>
@@ -260,7 +265,7 @@ export function GraphInsights() {
                   {Object.keys(result.nodes as Record<string, unknown>)
                     .slice(0, 20).map((k) => (
                     <li key={k} className="text-[11px]">
-                      #{k} {(result.nodes as Record<string, { title?: string }>)[k]?.title || ''}
+                      原ID #{k} {(result.nodes as Record<string, { title?: string }>)[k]?.title || ''}
                     </li>
                   ))}
                 </ul>

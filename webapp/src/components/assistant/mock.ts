@@ -330,7 +330,7 @@ export const mockApi = {
     return {
       date: nowIso().slice(0, 10),
       llm_enabled: true,
-      records_created_count: 1,
+      records_created_count: 2,
       records_created: [
         {
           record_id: 'rec_20260827_001',
@@ -340,6 +340,15 @@ export const mockApi = {
           outcome_zh: '成膜',
           status: 'final',
           self_summary: '80℃ 三天成膜完整，边缘略厚。',
+        },
+        {
+          // 进行中：不记结果（v2.2.0.1 老字段口径下结果为「未填」）
+          record_id: 'rec_20260827_002',
+          experiment_no: 'A6',
+          monomers: '均苯三甲醛 + 联苯二胺',
+          outcome: '',
+          outcome_zh: '未填',
+          status: 'final',
         },
       ],
       records_updated_count: 0,
@@ -352,6 +361,64 @@ export const mockApi = {
       literature: [],
       commentary:
         '今天完成 1 组实验（成膜）并算了 2 个 DFT 任务，节奏不错。明日建议：趁势把边缘厚度问题复盘一下，试试降低单体浓度。',
+      // v2.2.0.1：按进展分三段（进行中段无结果字段）
+      records_by_progress: {
+        running: {
+          progress: 'running',
+          label: '实验进行中',
+          count: 1,
+          created_count: 1,
+          updated_count: 0,
+          items: [
+            {
+              record_id: 'rec_20260827_002',
+              experiment_no: 'A6',
+              monomers: '均苯三甲醛 + 联苯二胺',
+              progress: 'running',
+              progress_zh: '实验进行中',
+              status: 'final',
+              change: 'created',
+              change_date: nowIso().slice(0, 10),
+              attachment_count: 2,
+              last_step: {
+                time_label: '第2天',
+                description: '浸泡反应中，溶液仍澄清。',
+                text: '第2天：浸泡反应中，溶液仍澄清。',
+              },
+            },
+          ],
+        },
+        finished: {
+          progress: 'finished',
+          label: '实验结束',
+          count: 1,
+          created_count: 1,
+          updated_count: 0,
+          items: [
+            {
+              record_id: 'rec_20260827_001',
+              experiment_no: 'A5',
+              monomers: '均苯三甲醛 + 对苯二胺',
+              outcome: 'film',
+              outcome_zh: '成膜',
+              status: 'final',
+              progress: 'finished',
+              progress_zh: '实验结束',
+              change: 'created',
+              change_date: nowIso().slice(0, 10),
+              self_summary: '80℃ 三天成膜完整，边缘略厚。',
+            },
+          ],
+        },
+        xrd_done: {
+          progress: 'xrd_done',
+          label: 'XRD 已完成',
+          count: 0,
+          created_count: 0,
+          updated_count: 0,
+          items: [],
+        },
+      },
     };
   },
 
@@ -367,6 +434,7 @@ export const mockApi = {
     ];
   },
 
+  // 参数名保持与真实 API 一致（调用方按签名传参），下划线前缀表示"有意不用"
   async dismissNudge(_favoriteId: string): Promise<import('./api').AssistantNudge[]> {
     return [];
   },

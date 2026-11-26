@@ -42,6 +42,47 @@ def apply_film_rates(df: pd.DataFrame, rates: dict) -> pd.DataFrame:
     }, index=df.index)
 
 
+def fit_smoothed_film_rates(df: pd.DataFrame, alpha: float = 10.0,
+                            label_col: str = "is_film") -> dict:
+    """Fit only on the caller's training partition; preserve legacy encoder."""
+    if alpha < 0 or df.empty:
+        raise ValueError("Smoothing must be nonnegative and training rows nonempty")
+    labels = df[label_col].astype(float)
+    if not np.isfinite(labels).all() or not labels.between(0, 1).all():
+        raise ValueError("Film targets must be finite values in [0, 1]")
+    gm = float(labels.mean())
+    rates = {"global_mean": gm, "alpha": float(alpha)}
+    for column, key in (("aldehyde_smiles", "ald_rate"), ("amine_smiles", "amine_rate")):
+        stats = df.assign(**{label_col: labels}).groupby(column)[label_col].agg(["sum", "count"])
+        rates[key] = ((stats["sum"] + alpha * gm) / (stats["count"] + alpha)).to_dict()
+    return rates
+
+
+def cross_fit_film_rates(df: pd.DataFrame, groups, n_splits: int = 5,
+                         seed: int = 42, alpha: float = 10.0) -> tuple[pd.DataFrame, dict]:
+    """OOF training features, plus an outer-training-only serving map.
+
+    ``groups`` must identify papers or parent lineages *within* the outer
+    training partition. Validation/test rows must never be passed here. Even
+    the unknown-monomer fallback excludes the row's entire inner holdout group.
+    """
+    from sklearn.model_selection import GroupKFold
+
+    groups = np.asarray(groups)
+    if len(groups) != len(df) or pd.isna(groups).any():
+        raise ValueError("One nonmissing source/lineage group is required per row")
+    n_groups = len(np.unique(groups))
+    folds = min(n_splits, n_groups)
+    if folds < 2:
+        raise ValueError("Cross fitting requires at least two source groups")
+    result = pd.DataFrame(np.nan, index=df.index, columns=FEATURE_NAMES)
+    splitter = GroupKFold(n_splits=folds, shuffle=True, random_state=seed)
+    for train, held in splitter.split(df, groups=groups):
+        rates = fit_smoothed_film_rates(df.iloc[train], alpha=alpha)
+        result.iloc[held] = apply_film_rates(df.iloc[held], rates).to_numpy()
+    return result, fit_smoothed_film_rates(df, alpha=alpha)
+
+
 def frequency_sample_weights(df: pd.DataFrame) -> pd.Series:
     """频率降权：w = 1/sqrt(醛频次 × 胺频次)，归一化到均值 1。
 

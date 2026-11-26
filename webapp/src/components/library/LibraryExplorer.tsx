@@ -23,11 +23,23 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
+import { CatalogueBrowser } from './CatalogueBrowser';
+import { PaperCollectionPanel } from './PaperCollectionPanel';
+import { PaperIdentityPanel } from './PaperIdentityPanel';
 
 const BASE = '/api/library';
 
 interface PaperRow {
   paper_id: string;
+  catalogue_number?: number | null;
+  catalogue_numbers?: number[];
+  legacy_paper_id?: string;
+  attachment_status?: {
+    main?: string;
+    si?: string;
+    user_reviewed?: boolean;
+    si_content_scopes?: string[];
+  };
   title: string;
   journal: string;
   year: number | null;
@@ -61,6 +73,28 @@ interface PaperDetail extends PaperRow {
   url: string;
   collections: string[];
   tags: string[];
+}
+
+function catalogueLabel(paper: PaperRow): string {
+  if (typeof paper.catalogue_number === 'number'
+      && Number.isInteger(paper.catalogue_number) && paper.catalogue_number > 0) {
+    return `文献 #${paper.catalogue_number}`;
+  }
+  return '未归档';
+}
+
+function attachmentLabel(paper: PaperRow): string {
+  const status = paper.attachment_status;
+  if (!status) return '';
+  const main = status.main === 'available' ? '正文已收录' : '正文未关联';
+  const scopes = status.si_content_scopes || [];
+  const partialOnly = scopes.length > 0 && scopes.every((scope) => scope === 'contents_only');
+  const si = status.si === 'available'
+    ? (partialOnly ? '仅收录SI目录页' : '补充资料已收录')
+    : status.si === 'user_checked_reason_unspecified'
+      ? '补充资料已人工核查，原因未逐篇标注'
+      : '补充资料状态未登记';
+  return `${main} · ${si}`;
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -104,9 +138,10 @@ export function LibraryExplorer({
 
   // 中栏
   const [q, setQ] = useState('');
-  const [sort, setSort] = useState('paper_id');
-  /** v1.9.8 C1：检索模式 —— full=全文(FTS) / vector=向量 / graph=图 / hybrid=RRF 融合 */
+  const [sort, setSort] = useState('catalogue_number');
+  /** full 是标题、作者等题录检索，PDF 正文在独立页签检索。 */
   const [searchMode, setSearchMode] = useState<'full' | 'vector' | 'graph' | 'hybrid'>('full');
+  const recallSearch = searchMode !== 'full' && Boolean(q.trim());
   const [degraded, setDegraded] = useState(false);
   const [routeNotes, setRouteNotes] = useState<string[]>([]);
   /** 混合检索进行中（首次会加载本地向量模型，可能数十秒） */
@@ -169,7 +204,7 @@ export function LibraryExplorer({
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.detail || `构建失败（${r.status}）`);
       const st = d.stats || {};
-      toast.success(`图谱已更新：节点 ${st.nodes ?? '-'} · 边 ${st.edges ?? '-'}`
+      toast.success(`本次处理 ${d.targets ?? '-'} 篇 · 全库图谱节点 ${st.nodes ?? '-'} · 边 ${st.edges ?? '-'}`
                     + `（${Object.entries(st.by_predicate || {}).map(([k, v]) => `${k}:${v}`).join(' ')}）`);
       window.dispatchEvent(new CustomEvent('cof:graph-updated'));
     } catch (e) {
@@ -202,6 +237,8 @@ export function LibraryExplorer({
   const [selected, setSelected] = useState<string>('');
 
   // 右栏
+  const detailRequest = useRef<AbortController | null>(null);
+  const searchRequest = useRef<AbortController | null>(null);
   const [detail, setDetail] = useState<PaperDetail | null>(null);
   const [notes, setNotes] = useState<Note[]>([]);
   const [noteDraft, setNoteDraft] = useState('');
@@ -229,85 +266,104 @@ export function LibraryExplorer({
   }, []);
 
   const search = useCallback(async (offset = 0) => {
+    if (recallSearch && offset !== 0) return;
+    searchRequest.current?.abort();
+    const controller = new AbortController();
+    searchRequest.current = controller;
     setLoading(true);
+    setHybridBusy(recallSearch);
+    setDegraded(false);
+    setRouteNotes([]);
     try {
-      // C1：非全文模式走混合检索（RRF 融合 + 逐条来源标注）
-      if (searchMode !== 'full' && offset === 0) {
+      if (recallSearch) {
         // 首次向量检索需在服务端加载本地嵌入模型（实测 30–60s）→ 必须清空列表并提示，
         // 否则会长时间显示**上一次的结果**，让人误以为徽标/检索没生效（已实测踩坑）
         setPapers([]);
         setTotal(0);
-        setHybridBusy(true);
         const r = await fetch(`/api/library/search/hybrid?q=${encodeURIComponent(q)}`
-                              + `&mode=${searchMode}&top_k=100`);
-        const d = r.ok ? await r.json() : { results: [] };
+                              + `&mode=${searchMode}&top_k=100`, { signal: controller.signal });
+        if (!r.ok) throw new Error(`文献检索失败（${r.status}）`);
+        const d = await r.json();
+        if (controller.signal.aborted) return;
         setDegraded(Boolean(d.degraded));
         setRouteNotes(d.notes ?? []);
         const rows = (d.results ?? []).map((x: {
           paper_id: string; title: string; journal: string; year: number | null;
           doi: string; sources?: string[]; score?: number;
+          catalogue_number?: number | null; catalogue_numbers?: number[];
+          legacy_paper_id?: string;
         }) => ({
           paper_id: x.paper_id, title: x.title, journal: x.journal, year: x.year,
           doi: x.doi, source: '', added_at: '',
+          catalogue_number: x.catalogue_number, catalogue_numbers: x.catalogue_numbers,
+          legacy_paper_id: x.legacy_paper_id,
           sources: x.sources ?? [], score: x.score,
         }));
         setPapers(rows);
         setTotal(rows.length);
-        setHybridBusy(false);
         return;
       }
-      // 竞态防护：非全文模式下，全文检索的结果**不得覆盖**混合检索结果
-      // （模式切换时防抖会先后触发两次请求，慢的那次会把 sources 冲掉 →
-      //  表现为"行在、来源徽标为空"，本缺陷已实测确认）
-      if (searchMode !== 'full') return;
       const params = new URLSearchParams({
         q, sort, direction, limit: '50', offset: String(offset),
       });
       if (activeCollection) params.set('collection_id', activeCollection);
       if (activeTag) params.set('tag', activeTag);
-      const data = await req<{ papers: PaperRow[]; total: number }>(`/papers?${params}`);
+      const data = await req<{ papers: PaperRow[]; total: number }>(`/papers?${params}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       setPapers((prev) => (offset === 0 ? data.papers : [...prev, ...data.papers]));
       setTotal(data.total);
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '检索失败');
+      if (!controller.signal.aborted) toast.error(e instanceof Error ? e.message : '检索失败');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        setHybridBusy(false);
+      }
     }
-  } , [q, sort, direction, activeCollection, activeTag, searchMode]);
+  }, [q, sort, direction, activeCollection, activeTag, searchMode, recallSearch]);
 
   useEffect(() => { void loadSidebar(); void loadStatus(); }, [loadSidebar, loadStatus]);
+  useEffect(() => () => detailRequest.current?.abort(), []);
 
   // 检索防抖（搜索框输入 300ms 后触发）
   useEffect(() => {
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => { void search(0); }, 300);
-    return () => { if (timer.current) window.clearTimeout(timer.current); };
+    return () => {
+      if (timer.current) window.clearTimeout(timer.current);
+      searchRequest.current?.abort();
+    };
   }, [search]);
 
   const openPaper = async (paperId: string) => {
+    detailRequest.current?.abort();
     setSelected(paperId);
     onSelectPaper?.(paperId);        // R1：通知外层（科研知识库）切换详情
     if (compact) return;             // 精简模式不加载右侧详情
+    const controller = new AbortController();
+    detailRequest.current = controller;
     setDetail(null);
     try {
       const [d, n] = await Promise.all([
-        req<PaperDetail>(`/papers/${encodeURIComponent(paperId)}`),
-        req<{ notes: Note[] }>(`/papers/${encodeURIComponent(paperId)}/notes`),
+        req<PaperDetail>(`/papers/${encodeURIComponent(paperId)}`, { signal: controller.signal }),
+        req<{ notes: Note[] }>(`/papers/${encodeURIComponent(paperId)}/notes`, { signal: controller.signal }),
       ]);
+      if (controller.signal.aborted) return;
       setDetail(d);
       setNotes(n.notes ?? []);
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '加载详情失败');
+      if (!controller.signal.aborted) toast.error(e instanceof Error ? e.message : '加载详情失败');
     }
   };
 
   const toggleCollection = async (collectionId: string, has: boolean) => {
     if (!detail) return;
+    const controller = detailRequest.current;
     try {
       await req(`/papers/${encodeURIComponent(detail.paper_id)}/collections/${collectionId}`,
         { method: has ? 'DELETE' : 'POST' });
       const d = await req<PaperDetail>(`/papers/${encodeURIComponent(detail.paper_id)}`);
-      setDetail(d);
+      if (!controller?.signal.aborted) setDetail(d);
       await loadSidebar();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '操作失败');
@@ -316,11 +372,15 @@ export function LibraryExplorer({
 
   const addTag = async () => {
     if (!detail || !tagDraft.trim()) return;
+    const controller = detailRequest.current;
     try {
       await req(`/papers/${encodeURIComponent(detail.paper_id)}/tags`,
         { method: 'POST', body: JSON.stringify({ tag: tagDraft.trim() }) });
-      setTagDraft('');
-      setDetail(await req<PaperDetail>(`/papers/${encodeURIComponent(detail.paper_id)}`));
+      const d = await req<PaperDetail>(`/papers/${encodeURIComponent(detail.paper_id)}`);
+      if (!controller?.signal.aborted) {
+        setTagDraft('');
+        setDetail(d);
+      }
       await loadSidebar();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '打标签失败');
@@ -329,10 +389,12 @@ export function LibraryExplorer({
 
   const removeTag = async (tag: string) => {
     if (!detail) return;
+    const controller = detailRequest.current;
     try {
       await req(`/papers/${encodeURIComponent(detail.paper_id)}/tags/${encodeURIComponent(tag)}`,
         { method: 'DELETE' });
-      setDetail(await req<PaperDetail>(`/papers/${encodeURIComponent(detail.paper_id)}`));
+      const d = await req<PaperDetail>(`/papers/${encodeURIComponent(detail.paper_id)}`);
+      if (!controller?.signal.aborted) setDetail(d);
       await loadSidebar();
     } catch { /* 已提示 */ }
   };
@@ -394,47 +456,44 @@ export function LibraryExplorer({
     <Card>
       <CardHeader className="pb-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle className="text-base">文献库（三栏浏览）</CardTitle>
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <CardTitle className="text-base">文献库</CardTitle>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             {stats && (
               <span>
                 {stats.papers} 篇 · {stats.figures} 图 · {stats.entries} 条目 · {stats.notes} 笔记
                 {verifyOk === false && <span className="ml-1 text-destructive">（索引校验不一致）</span>}
               </span>
             )}
-            <Button size="sm" variant="outline" className="h-7 px-2 text-xs"
-                    disabled={busy} onClick={() => void rebuild()}>
-              <RefreshCw className={cn('mr-1 h-3 w-3', busy && 'animate-spin')} />重建索引
-            </Button>
-            {/* G0：构建图谱（让引用图分析与图查询有数据） */}
-            <Button size="sm" variant="outline" className="h-7 px-2 text-xs"
-                    disabled={graphBusy}
-                    title="同步文献间关系：cites（按 DOI 调 Crossref）、similar_to（向量近邻）、实体（技术/指标/属性）"
-                    onClick={() => void buildGraph()}>
-              <Network className={cn('mr-1 h-3 w-3', graphBusy && 'animate-pulse')} />
-              {graphBusy ? '建图中…' : '构建图谱'}
-            </Button>
-            {/* v1.9.8 C3：OpenAlex / Semantic Scholar 补全（免费无 key） */}
-            <Button size="sm" variant="outline" className="h-7 px-2 text-xs"
-                    disabled={enriching}
-                    title="按 DOI 从 OpenAlex / Semantic Scholar 补全缺失的年份、期刊与被引量（只补空、不覆盖）"
-                    onClick={() => void enrichMissing()}>
-              <Sparkles className={cn('mr-1 h-3 w-3', enriching && 'animate-pulse')} />
-              {enriching ? '补全中…' : '补全元数据'}
-            </Button>
-            {/* v1.9.8 C5：图谱导出（JSON Canvas / GraphML / 离线 HTML） */}
-            <select className="h-7 rounded-md border border-input bg-background px-1 text-[11px]"
-                    value=""
-                    title="导出关联图谱：Obsidian 画布 / GraphML（Gephi、yEd）/ 离线可交互页面"
-                    onChange={(e) => { if (e.target.value) exportGraph(e.target.value); }}>
-              <option value="">导出图谱…</option>
-              <option value="jsoncanvas">Obsidian 画布（.canvas）</option>
-              <option value="graphml">GraphML（Gephi/yEd）</option>
-              <option value="html">离线可交互页面</option>
-            </select>
+            <details>
+              <summary className="cursor-pointer rounded-md px-2 py-1 font-medium text-foreground hover:bg-muted">文献库维护</summary>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void rebuild()}>
+                  <RefreshCw className={cn('h-4 w-4', busy && 'animate-spin')} />重建索引
+                </Button>
+                <Button size="sm" variant="outline" disabled={graphBusy} onClick={() => void buildGraph()}
+                        title="同步论文引用、向量近邻和技术、指标、属性关系">
+                  <Network className={cn('h-4 w-4', graphBusy && 'animate-pulse')} />
+                  {graphBusy ? '建图中…' : '构建图谱'}
+                </Button>
+                <Button size="sm" variant="outline" disabled={enriching} onClick={() => void enrichMissing()}
+                        title="按 DOI 补全年份、期刊与被引量的缺失字段">
+                  <Sparkles className={cn('h-4 w-4', enriching && 'animate-pulse')} />
+                  {enriching ? '补全中…' : '补全元数据'}
+                </Button>
+                <select className="h-8 rounded-md border border-input bg-background px-2 text-sm"
+                        value="" aria-label="导出图谱格式"
+                        onChange={(e) => { if (e.target.value) exportGraph(e.target.value); }}>
+                  <option value="">导出图谱…</option>
+                  <option value="jsoncanvas">Obsidian 画布（.canvas）</option>
+                  <option value="graphml">GraphML（Gephi/yEd）</option>
+                  <option value="html">离线可交互页面</option>
+                </select>
+              </div>
+            </details>
           </div>
         </div>
       </CardHeader>
+      <CatalogueBrowser onSelectPaper={(paperId) => { void openPaper(paperId); }} />
       <CardContent className="p-0">
         <div className={cn('grid grid-cols-1 overflow-hidden border-t border-border',
                            'h-[calc(100vh-340px)] min-h-[420px]',
@@ -454,12 +513,13 @@ export function LibraryExplorer({
                 <button
                   key={c.collection_id || 'none'}
                   type="button"
+                  disabled={recallSearch}
                   onClick={() => { setActiveCollection(c.collection_id); setActiveTag(''); }}
                   className={cn(
                     'flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-sm transition-colors',
-                    activeCollection === c.collection_id
+                    !recallSearch && activeCollection === c.collection_id
                       ? 'bg-primary/10 font-medium text-primary'
-                      : 'hover:bg-accent',
+                      : 'hover:bg-accent disabled:opacity-50',
                   )}
                 >
                   <span className="truncate">{c.name}</span>
@@ -486,12 +546,13 @@ export function LibraryExplorer({
               )}
               {tags.map((t) => (
                 <button key={t.name} type="button"
+                        disabled={recallSearch}
                         onClick={() => { setActiveTag(activeTag === t.name ? '' : t.name); setActiveCollection(''); }}
                         className={cn(
                           'rounded-full border px-2 py-0.5 text-[11px] transition-colors',
-                          activeTag === t.name
+                          !recallSearch && activeTag === t.name
                             ? 'border-primary bg-primary/10 text-primary'
-                            : 'border-border hover:bg-accent',
+                            : 'border-border hover:bg-accent disabled:opacity-50',
                         )}>
                   {t.name} · {t.count}
                 </button>
@@ -505,7 +566,7 @@ export function LibraryExplorer({
               <div className="relative min-w-[180px] flex-1">
                 <Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-muted-foreground" />
                 <Input value={q} onChange={(e) => setQ(e.target.value)}
-                       placeholder="全文检索（标题 / 摘要 / 作者 / 标签）"
+                       placeholder="文献编号 / 标题 / 摘要 / 作者 / 标签"
                        className="h-8 pl-7 text-sm" />
                 {q && (
                   <button type="button" title="清空" onClick={() => setQ('')}
@@ -514,9 +575,10 @@ export function LibraryExplorer({
                   </button>
                 )}
               </div>
-              <select value={sort} onChange={(e) => setSort(e.target.value)}
-                      className="h-8 rounded-md border border-input bg-background px-2 text-xs">
-                <option value="paper_id">按编号</option>
+              <select value={sort} onChange={(e) => setSort(e.target.value)} disabled={recallSearch}
+                      aria-label="题录排序" className="h-8 rounded-md border border-input bg-background px-2 text-xs disabled:opacity-50">
+                <option value="catalogue_number">按文献编号</option>
+                <option value="paper_id">按原ID</option>
                 <option value="year">按年份</option>
                 <option value="added_at">按入库时间</option>
                 <option value="title">按标题</option>
@@ -524,14 +586,15 @@ export function LibraryExplorer({
               {/* v1.9.8 C1：三态检索开关（向量 / 图 / RRF 融合） */}
               <select value={searchMode}
                       onChange={(e) => setSearchMode(e.target.value as typeof searchMode)}
-                      title="检索模式：全文为 FTS 关键词；向量/图/混合走服务端融合检索（命中会标注来源）"
+                      aria-label="文献检索方式"
                       className="h-8 rounded-md border border-input bg-background px-2 text-xs">
-                <option value="full">全文检索</option>
+                <option value="full">题录关键词</option>
                 <option value="vector">向量召回</option>
                 <option value="graph">图谱召回</option>
                 <option value="hybrid">混合（RRF）</option>
               </select>
               <Button size="sm" variant="outline" className="h-8 px-2 text-xs"
+                      disabled={recallSearch}
                       onClick={() => setDirection(direction === 'desc' ? 'asc' : 'desc')}>
                 {direction === 'desc' ? '倒序' : '正序'}
               </Button>
@@ -540,10 +603,9 @@ export function LibraryExplorer({
             <div className="flex items-center justify-between px-3 py-1.5 text-[11px] text-muted-foreground">
               <span>
                 共 {total} 篇
-                {activeCollection && ` · 集合：${collections.find((c) => c.collection_id === activeCollection)?.name ?? ''}`}
-                {activeTag && ` · 标签：${activeTag}`}
-                {searchMode !== 'full' && ` · 模式：${
-                  searchMode === 'hybrid' ? '混合(RRF)' : searchMode === 'vector' ? '向量' : '图谱'}`}
+                {!recallSearch && activeCollection && ` · 集合：${collections.find((c) => c.collection_id === activeCollection)?.name ?? ''}`}
+                {!recallSearch && activeTag && ` · 标签：${activeTag}`}
+                {recallSearch && ' · 按相关度排序 · 集合与标签筛选仅适用于题录关键词'}
               {/* C1：检索进行中提示（首次向量检索要加载本地模型，实测 30–60s） */}
               {hybridBusy && (
                 <span className="ml-2 text-[10px] text-amber-600">
@@ -579,15 +641,22 @@ export function LibraryExplorer({
                       {p.title || '（无标题）'}
                     </span>
                     <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
-                      #{p.paper_id}
+                      {catalogueLabel(p)}
+                      {` · 原ID #${p.legacy_paper_id || p.paper_id}`}
                       {p.journal ? ` · ${p.journal}` : ''}
                       {p.year ? ` · ${p.year}` : ''}
                       {p.doi ? ` · ${p.doi}` : ''}
                     </span>
+                    {p.attachment_status && (
+                      <span className="mt-0.5 block text-[10px] text-muted-foreground"
+                        title="附件收录与内容审核分别记录；有补充资料不代表实验条件已经完整审核。">
+                        {attachmentLabel(p)}
+                      </span>
+                    )}
                     {/* C1：混合检索的来源标注（哪几路命中）
                         注意：非全文模式**无条件渲染**（无来源时显示占位），
                         否则一旦 sources 为空就完全看不见，难以判断是"没命中"还是"没渲染" */}
-                    {searchMode !== 'full' && (
+                    {recallSearch && (
                       <span className="mt-1 flex flex-wrap items-center gap-1">
                         {(p.sources && p.sources.length > 0) ? (
                           <>
@@ -597,7 +666,7 @@ export function LibraryExplorer({
                                       s === 'graph'
                                         ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600'
                                         : 'border-sky-500/40 bg-sky-500/10 text-sky-600')}>
-                                {s === 'graph' ? '图谱' : '向量'}
+                                {s === 'catalogue' ? '编号' : s === 'graph' ? '图谱' : '向量'}
                               </span>
                             ))}
                             {typeof p.score === 'number' && (
@@ -640,7 +709,7 @@ export function LibraryExplorer({
               {papers.length === 0 && !loading && (
                 <p className="p-4 text-center text-sm text-muted-foreground">没有匹配的文献</p>
               )}
-              {papers.length < total && (
+              {!recallSearch && papers.length < total && (
                 <div className="p-2 text-center">
                   <Button size="sm" variant="outline" disabled={loading}
                           onClick={() => void search(papers.length)}>
@@ -654,7 +723,7 @@ export function LibraryExplorer({
           {/* 右：详情（精简模式下隐藏，详情由外层文献卡片承担） */}
           {!compact && (
           <div className="min-w-0 border-l border-border p-3">
-            {!detail ? (
+            {!detail || detail.paper_id !== selected ? (
               <p className="mt-8 text-center text-sm text-muted-foreground">
                 选择左侧文献查看详情
                 <br />
@@ -667,16 +736,27 @@ export function LibraryExplorer({
                 <div>
                   <p className="text-sm font-medium leading-snug">{detail.title || '（无标题）'}</p>
                   <p className="mt-1 text-[11px] text-muted-foreground">
-                    #{detail.paper_id}
+                    {catalogueLabel(detail)}
+                    {` · 原ID #${detail.legacy_paper_id || detail.paper_id}`}
                     {detail.authors.length > 0 && ` · ${detail.authors.slice(0, 3).join('，')}`}
                     {detail.authors.length > 3 && ' 等'}
                   </p>
+                  {detail.catalogue_numbers && detail.catalogue_numbers.length > 1 && (
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      对应目录编号：{detail.catalogue_numbers.map((number) => `#${number}`).join('、')}
+                    </p>
+                  )}
+                  {detail.attachment_status && (
+                    <p className="mt-1 text-[11px] text-muted-foreground">{attachmentLabel(detail)}</p>
+                  )}
                   <p className="text-[11px] text-muted-foreground">
                     {[detail.journal, detail.year].filter(Boolean).join(' · ') || '期刊信息缺失'}
                     {detail.doi && ` · ${detail.doi}`}
                   </p>
                 </div>
 
+                <PaperCollectionPanel paperId={detail.paper_id} />
+                <PaperIdentityPanel paperId={detail.paper_id} />
                 {detail.abstract ? (
                   <p className="line-clamp-4 text-xs text-muted-foreground" title={detail.abstract}>
                     {detail.abstract}

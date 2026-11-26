@@ -114,6 +114,65 @@ def _refresh_module_level_paths() -> None:
                 pass
 
 
+def _load_psi4_guard():
+    """导入 tests/_psi4_guard.py（非常规 import-mode 下兜底补齐 sys.path）。"""
+    try:
+        import _psi4_guard
+        return _psi4_guard
+    except ImportError:  # pragma: no cover - importlib 等非常规 import-mode
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _psi4_guard
+        return _psi4_guard
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_real_psi4_in_tests():
+    """v2.2.0.1 红线：测试会话**绝不允许**启动真实 Psi4 计算（事故驱动）。
+
+    事故：test_psi4_backend.py 的 3 个用例建了 psi4 任务却不等终态，monkeypatch
+    回滚后后台 daemon 线程才调用真实 compute_binding_psi4 → 真的起了
+    `psi4-env\\python.exe run_psi4.py`（上万秒 CPU），会话结束线程被收掉、子进程
+    成孤儿，占住 basetemp 目录导致后续 pytest 会话 setup PermissionError。
+
+    这里做两件事（细节见 tests/_psi4_guard.py）：
+      1. 会话期间拦截「真实 psi4 解释器 + run_psi4.py」的启动（抛错阻止）；
+      2. 会话结束核对并清理本进程遗留的 run_psi4.py 子进程。
+    违规不静默：pytest_sessionfinish 会把会话判为失败（见下方钩子）。
+    """
+    guard = _load_psi4_guard()
+    guard.VIOLATIONS.clear()
+    armed = guard.install()
+    if not armed:  # COF_TEST_PSI4_SMOKE=1：显式 opt-in 真实冒烟，放行
+        yield
+        guard.reap_live_run_psi4_children()
+        return
+    yield
+    guard.uninstall()
+    guard.reap_live_run_psi4_children()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """真实 psi4 启动/残留被拦下时，把会话显式判为失败（不静默放过）。"""
+    try:
+        guard = _load_psi4_guard()
+    except Exception:  # pragma: no cover
+        return
+    if not guard.VIOLATIONS:
+        return
+    print("\n" + "=" * 72)
+    print("测试红线违规：本次 pytest 会话尝试启动/遗留了真实 Psi4 计算")
+    for rec in guard.VIOLATIONS:
+        print("  -", rec)
+    print("说明：真实 psi4 计算只能出现在显式 opt-in 的冒烟用例"
+          "（COF_TEST_PSI4_SMOKE=1）中；其余用例请用假解释器/假脚本打桩。")
+    print("会话判定：FAILED（exit status 置 1）")
+    print("=" * 72)
+    if session.exitstatus == 0:
+        session.exitstatus = 1
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _no_docker_autostart():
     """测试会话禁用 CREST Docker 探测的 Docker Desktop 自动拉起

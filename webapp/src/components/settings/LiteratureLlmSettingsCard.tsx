@@ -53,6 +53,20 @@ interface EmbedStatus {
   model?: string;
 }
 
+const DEFAULT_SETTINGS: Settings = {
+  enabled: false,
+  base_url: '',
+  api_key: '',
+  model: '',
+  embedding_provider: 'off',
+  embedding_model: '',
+  embedding_api_key: '',
+  vision_enabled: false,
+  vision_base_url: '',
+  vision_api_key: '',
+  vision_model: '',
+};
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
@@ -78,7 +92,11 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [saved, setSaved] = useState<Settings | null>(null);
+  const [loadError, setLoadError] = useState(false);
   const [embed, setEmbed] = useState<EmbedStatus | null>(null);
+  const [embedError, setEmbedError] = useState(false);
+  const [embedLoading, setEmbedLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -87,21 +105,38 @@ export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
   const [newVisionKey, setNewVisionKey] = useState('');   // 视觉模型 key（可选）
 
   const load = useCallback(async () => {
+    setLoadError(false);
     try {
-      const [s, e] = await Promise.all([
-        req<Settings>('/llm-settings'),
-        req<EmbedStatus>('/embedding-status'),
-      ]);
+      const s = { ...DEFAULT_SETTINGS, ...await req<Partial<Settings>>('/llm-settings') };
       setSettings(s);
-      setEmbed(e);
+      setSaved(s);
     } catch {
-      /* 页面级 offline 提示兜底 */
+      setLoadError(true);
+    }
+  }, []);
+
+  const loadEmbeddingStatus = useCallback(async () => {
+    setEmbedLoading(true);
+    setEmbedError(false);
+    setEmbed(null);
+    try {
+      setEmbed(await req<EmbedStatus>('/embedding-status'));
+    } catch {
+      setEmbedError(true);
+    } finally {
+      setEmbedLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (!offline) {
+      void load();
+      void loadEmbeddingStatus();
+    }
+  }, [load, loadEmbeddingStatus, offline]);
+
+  const connectionChanged = Boolean(newKey.trim() || settings?.enabled !== saved?.enabled ||
+    settings?.base_url !== saved?.base_url || settings?.model !== saved?.model);
 
   const save = async () => {
     if (!settings) return;
@@ -125,7 +160,9 @@ export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
       setNewKey('');
       setNewEmbedKey('');
       setNewVisionKey('');
+      setTestResult(null);
       await load();
+      void loadEmbeddingStatus();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '保存失败');
     } finally {
@@ -140,7 +177,6 @@ export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
       const r = await req<{ ok: boolean; message: string }>(
         '/llm-settings/test', { method: 'POST' });
       setTestResult(r);
-      toast.success(r.message);
     } catch (e) {
       setTestResult({ ok: false, message: e instanceof Error ? e.message : '测试失败' });
     } finally {
@@ -152,7 +188,12 @@ export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
     return (
       <Card>
         <CardContent className="p-4 text-sm text-muted-foreground">
-          加载文献解析设置中…
+          {offline ? '服务重新连接后可配置文献解析。' : loadError ? (
+            <div className="flex flex-wrap items-center gap-2">
+              文献解析设置读取失败
+              <Button variant="outline" size="sm" onClick={() => void load()}>重新读取</Button>
+            </div>
+          ) : '加载文献解析设置中…'}
         </CardContent>
       </Card>
     );
@@ -163,11 +204,10 @@ export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <Brain className="h-4 w-4 text-gold" />
-          文献解析 LLM
+          文献解析
         </CardTitle>
         <CardDescription>
-          用于把文献全文提取为结构化知识（单体/成膜体系/条件/表征/DFT），
-          独立于助手 LLM 与联网搜索；关闭时降级为 SMILES 正则扫描。
+          从文献全文提取单体、实验条件和表征。关闭时保留基础化学文本识别。
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -215,26 +255,33 @@ export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
         </div>
 
         <div className="space-y-1.5">
-          <Label>embedding 提供方</Label>
+          <Label>语义检索</Label>
           <Select
             value={settings.embedding_provider}
             onValueChange={(v) => setSettings((s) => (s ? { ...s, embedding_provider: v } : s))}
             disabled={offline}
           >
-            <SelectTrigger aria-label="embedding 提供方">
+            <SelectTrigger aria-label="语义检索提供方">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="off">关闭（图检索 + 文本匹配兜底）</SelectItem>
-              <SelectItem value="local">本地离线（dphuanjing + bge-m3）</SelectItem>
+              <SelectItem value="off">关闭向量检索（保留关键词与图检索）</SelectItem>
+              <SelectItem value="local">本地离线（bge-m3）</SelectItem>
               <SelectItem value="online">在线（DashScope text-embedding-v4）</SelectItem>
             </SelectContent>
           </Select>
-          {embed && (
+          {embedLoading && <p className="text-xs text-muted-foreground">正在检测已保存的语义检索配置…</p>}
+          {embedError && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              暂时无法读取语义检索状态
+              <Button size="sm" variant="ghost" onClick={() => void loadEmbeddingStatus()}>重试</Button>
+            </div>
+          )}
+          {embed && embed.provider === settings.embedding_provider && (
             <p className={`flex items-center gap-1 text-xs ${embed.available ? 'text-success' : 'text-muted-foreground'}`}>
               {embed.available ? <CheckCircle2 className="h-3 w-3" /> : <XCircle className="h-3 w-3" />}
               {embed.available
-                ? `本地 embedding 可用（${embed.model ?? ''}）`
+                ? (embed.provider === 'local' ? `已检测到本地依赖（${embed.model || 'bge-m3'}）` : '在线凭据已配置')
                 : embed.reason}
             </p>
           )}
@@ -253,7 +300,7 @@ export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
         )}
         {settings.embedding_provider === 'online' && (
           <div className="space-y-1.5">
-            <Label htmlFor="lit-emb-key">在线 embedding Key</Label>
+            <Label htmlFor="lit-emb-key">在线语义检索 Key</Label>
             <Input
               id="lit-emb-key"
               type="password"
@@ -347,25 +394,27 @@ export function LiteratureLlmSettingsCard({ offline }: { offline: boolean }) {
                 />
               </div>
               <p className={`text-xs ${settings.vision_status?.available ? 'text-success' : 'text-muted-foreground'}`}>
-                {settings.vision_status?.available
-                  ? `视觉读图可用（${settings.vision_status.model}${settings.vision_status.inherits_main ? '，端点/key 沿用解析 LLM' : ''}）`
-                  : '启用后请填写视觉模型名（端点/key 可留空沿用解析 LLM）并保存'}
+                {settings.vision_status?.available && settings.vision_model === saved?.vision_model &&
+                  settings.vision_base_url === saved?.vision_base_url && !newVisionKey
+                  ? `视觉配置已填写（${settings.vision_status.model}${settings.vision_status.inherits_main ? '，沿用解析模型端点' : ''}）`
+                  : '填写视觉模型名并保存后生效'}
               </p>
             </>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button onClick={() => void save()} disabled={busy || offline}>
             {busy && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
             保存设置
           </Button>
-          <Button variant="outline" onClick={() => void test()} disabled={testing || offline}>
+          <Button variant="outline" onClick={() => void test()} disabled={testing || offline || busy || connectionChanged}>
             {testing && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
-            测试连接
+            测试已保存连接
           </Button>
-          {testResult && (
-            <span className={`text-xs ${testResult.ok ? 'text-success' : 'text-destructive'}`}>
+          {connectionChanged && <span className="text-xs text-muted-foreground">保存后可测试连接。</span>}
+          {testResult && !connectionChanged && (
+            <span role="status" className={`text-xs ${testResult.ok ? 'text-success' : 'text-destructive'}`}>
               {testResult.message}
             </span>
           )}

@@ -221,11 +221,11 @@ class TestEvidenceWhitelist:
         assert refs[0]['ref'] in ('rec_20260722_001', 'rec_20260722_002')
         assert n_valid >= 1
 
-    def test_empty_refs_fallback(self):
-        """LLM 不给引用：兜底补白名单内真实记录 + 文献"""
+    def test_empty_refs_remain_unsubstantiated(self):
+        """原自动挂引用契约被科学支持审核取代；未引用不冒充已有依据。"""
         refs, unverified, n_valid = it.normalize_evidence(
             {}, self.records, self.lit_refs, self.graph_ids)
-        assert refs and n_valid == len(refs)
+        assert refs == [] and unverified == [] and n_valid == 0
 
 
 # ---------------------------------------------------------------- ③ confidence
@@ -234,7 +234,8 @@ class TestConfidence:
     def test_dict_form_accepted(self):
         c = it.normalize_confidence(
             {'confidence': {'level': 'high', 'reason': '证据充分'}}, n_valid=2)
-        assert c == {'level': 'high', 'reason': '证据充分'}
+        assert c['level'] == 'medium'
+        assert '科学支持尚未审核' in c['reason']
 
     def test_bare_string_accepted(self):
         c = it.normalize_confidence({'confidence': 'low'}, n_valid=1)
@@ -279,7 +280,8 @@ class TestWriteSuggestions:
             batch='batch_test', graph_ref_ids=[])
         assert len(written) == 1
         doc = json.loads((tmp_path / f'{written[0]}.json').read_text(encoding='utf-8'))
-        assert doc['payload']['confidence']['level'] == 'high'
+        assert doc['payload']['confidence']['level'] == 'medium'
+        assert doc['payload']['evidence_support']['scientific_support'] == 'unassessed'
         # 编造引用被剔除，原文记录在 unverified_refs
         refs = [r['ref'] for r in doc['evidence_refs']]
         assert 'fake_doi_10.1234/nonexist' not in refs

@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -50,14 +51,23 @@ def _read_json(path: Path) -> dict:
 
 def _from_local() -> dict:
     d = _read_json(LOCAL_SETTINGS)
-    if d.get("base_url") and d.get("api_key"):
-        return {
-            "base_url": d.get("base_url"),
-            "api_key": d.get("api_key"),
-            "model": d.get("model") or "",
-            "source": "local_settings",
-        }
-    return {}
+    base_url = d.get("base_url") or ""
+    api_key = d.get("api_key") or ""
+    key_source = "local_settings"
+    if not api_key and d.get("api_key_source") in ("env", "longcat_seed"):
+        key_source = d["api_key_source"]
+        inherited = _from_env() if key_source == "env" else _from_longcat_seed()
+        if _same_endpoint(base_url, inherited.get("base_url", "")):
+            api_key = inherited.get("api_key") or ""
+    if not base_url or not api_key:
+        return {}
+    return {
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": d.get("model") or "",
+        "source": "local_settings",
+        "key_source": key_source,
+    }
 
 
 def _from_env() -> dict:
@@ -100,6 +110,33 @@ def _resolve() -> dict:
     return {}
 
 
+def _same_endpoint(left: str, right: str) -> bool:
+    return bool(left and right and left.strip().rstrip("/") == right.strip().rstrip("/"))
+
+
+def _connection_draft(base_url: str, api_key: str, model: str, retain_api_key: bool) -> dict:
+    base_url, api_key, model = base_url.strip(), api_key.strip(), model.strip()
+    try:
+        endpoint = urlsplit(base_url)
+        valid = (endpoint.scheme in ("http", "https") and endpoint.hostname
+                 and not (endpoint.username or endpoint.password or endpoint.query or endpoint.fragment))
+        _ = endpoint.port
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("请输入有效的 HTTP 或 HTTPS 服务地址，地址里无需附带凭据、查询参数或片段。")
+    key_source = "local_settings"
+    if not api_key and retain_api_key:
+        saved = _resolve()
+        if not _same_endpoint(base_url, saved.get("base_url", "")):
+            raise ValueError("服务地址已变化，请填写这个地址的 API Key。")
+        api_key = saved.get("api_key") or ""
+        key_source = saved.get("key_source") or saved.get("source") or "local_settings"
+    if not api_key:
+        raise ValueError("请填写 API Key。")
+    return {"base_url": base_url, "api_key": api_key, "model": model, "key_source": key_source}
+
+
 def _mask(key: str) -> str:
     if not key:
         return ""
@@ -134,22 +171,32 @@ def get_settings() -> dict:
         "model": cfg.get("model", ""),
         "api_key_masked": _mask(cfg["api_key"]),
         "source": cfg["source"],
+        "key_source": cfg.get("key_source") or cfg["source"],
     }
 
 
-def save_settings(base_url: str, api_key: str, model: str) -> None:
+def save_settings(base_url: str, api_key: str, model: str, *, retain_api_key: bool = False) -> None:
     """写入 config/llm_settings.local.json（gitignored，密钥只落这里）。
 
     读-改-写：保留同文件其他字段（如 assistant_memory_enabled，
     由 src/assistant/memory.py 的开关读写维护），互不覆盖。
     """
-    LOCAL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    key_source = "local_settings"
+    if retain_api_key:
+        draft = _connection_draft(base_url, api_key, model, retain_api_key=True)
+        base_url, api_key, model = draft["base_url"], draft["api_key"], draft["model"]
+        key_source = draft["key_source"]
+
     payload = _read_json(LOCAL_SETTINGS)
     payload.update({
         "base_url": (base_url or "").strip(),
-        "api_key": (api_key or "").strip(),
+        "api_key": (api_key or "").strip() if key_source == "local_settings" else "",
         "model": (model or "").strip(),
     })
+    payload.pop("api_key_source", None)
+    if key_source != "local_settings":
+        payload["api_key_source"] = key_source
+    LOCAL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
     LOCAL_SETTINGS.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -349,9 +396,7 @@ def chat_completion(
     return content
 
 
-def test_connection() -> tuple:
-    """最小调用验证连通性，返回 (成功与否, 信息)。不抛异常。"""
-    cfg = _resolve()
+def _test_connection(cfg: dict) -> tuple[bool, str]:
     if not cfg:
         return False, "未配置 LLM（请在设置页填写 base_url / api_key / model）"
     try:
@@ -362,7 +407,21 @@ def test_connection() -> tuple:
             temperature=0.0,
         )
         if isinstance(content, str) and content.strip():
-            return True, f"连接成功（{cfg.get('model') or '默认模型'}）：{content.strip()[:50]}"
+            reply = content.strip().replace(cfg["api_key"], "••••")[:50]
+            return True, f"连接成功：{reply}"
         return False, "连接成功但响应为空"
-    except Exception as exc:  # 注意：异常信息不含密钥（密钥只在 header）
-        return False, f"连接失败：{type(exc).__name__}: {exc}"
+    except requests.exceptions.HTTPError as exc:
+        code = exc.response.status_code if exc.response is not None else None
+        return False, f"连接失败：服务返回 HTTP {code}。" if code else "连接失败：服务拒绝了请求。"
+    except Exception as exc:
+        return False, f"连接失败：{type(exc).__name__}。请检查服务地址、模型和凭据。"
+
+
+def test_connection() -> tuple[bool, str]:
+    """测试当前生效的配置。"""
+    return _test_connection(_resolve())
+
+
+def test_connection_draft(base_url: str, api_key: str, model: str, *, retain_api_key: bool = False) -> tuple[bool, str]:
+    """测试表单输入，保持已保存的设置不变。"""
+    return _test_connection(_connection_draft(base_url, api_key, model, retain_api_key))

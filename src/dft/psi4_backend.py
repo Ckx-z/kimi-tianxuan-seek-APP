@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
@@ -428,6 +429,63 @@ def _read_xyz_with_atoms(path: Path) -> str | None:
         return None
 
 
+# 存活中的 psi4 子进程（取消/超时/解释器退出统一回收；见 _kill_process_tree）
+_LIVE_CHILDREN: set = set()
+_LIVE_CHILDREN_LOCK = threading.Lock()
+
+
+def _kill_process_tree(proc, timeout: float = 10.0) -> None:
+    """终止子进程**及其后代**，并等它退出（尽力而为，从不抛异常）。
+
+    v2.2.0.1：此前取消/超时只 `proc.kill()`（= TerminateProcess 直接子进程），
+    而 psi4 运行期会派生辅助进程（如 D3 色散后端的 s-dftd3.exe，见本模块
+    子进程 env 里把 psi4-env 的 Library/bin 加进 PATH 的注释）——只杀直接子进程
+    会把这些后代留成孤儿。Windows 用 taskkill /T 杀整棵树；其他平台退回 kill。
+    """
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=timeout,
+                           creationflags=getattr(subprocess,
+                                                  "CREATE_NO_WINDOW", 0))
+        else:  # pragma: no cover - 非 Windows 部署
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        pass
+
+
+def _reap_leftover_children() -> None:
+    """解释器退出时清掉仍存活的 psi4 子进程（atexit 兜底）。
+
+    事故驱动（v2.2.0.1）：任务跑在 daemon 线程里，进程退出时线程被直接收掉，
+    子进程随即变孤儿（父进程消失、无成果文件、占住运行目录，真 DFT 还会继续
+    烧 CPU 数小时）。这里在解释器正常退出时统一收拾：这些计算已无法回传结果，
+    留着只会占资源、占目录锁。
+    """
+    with _LIVE_CHILDREN_LOCK:
+        procs = [p for p in _LIVE_CHILDREN if p.poll() is None]
+    for p in procs:
+        logger.warning("解释器退出：终止仍在运行的 Psi4 子进程 pid=%s", p.pid)
+        _kill_process_tree(p)
+
+
+atexit.register(_reap_leftover_children)
+
+
 def _run_psi4_script(script_text: str, cwd: Path, timeout: int,
                      on_stage=None,
                      cancel_event: threading.Event | None = None) -> dict:
@@ -492,6 +550,8 @@ def _run_psi4_script(script_text: str, cwd: Path, timeout: int,
         raise Psi4NotInstalledError(INSTALL_HINT)
     except OSError as exc:
         raise DftError(f"Psi4 子进程启动失败：{exc}")
+    with _LIVE_CHILDREN_LOCK:
+        _LIVE_CHILDREN.add(proc)  # 解释器退出兜底回收（见 _reap_leftover_children）
 
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
@@ -522,27 +582,27 @@ def _run_psi4_script(script_text: str, cwd: Path, timeout: int,
     try:
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                proc.kill()
-                try:
-                    proc.wait(timeout=10)
-                except Exception:
-                    pass
+                # 杀整棵进程树（含 psi4 派生的辅助进程），不留孤儿
+                _kill_process_tree(proc)
                 raise JobCancelledError("任务已取消")
             try:
                 proc.wait(timeout=0.5)
                 break
             except subprocess.TimeoutExpired:
                 if time.monotonic() >= deadline:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=10)
-                    except Exception:
-                        pass
+                    _kill_process_tree(proc)
                     raise DftError(
                         f"Psi4 计算超时（超过 {timeout} 秒仍未完成）：体系过大或优化不收敛，"
                         "可设环境变量 COF_DFT_TIMEOUT_PSI4 放宽超时，或改用 xTB 快速档"
                         f"（运行目录保留供诊断：{cwd}）")
+    except BaseException:
+        # 任何异常/中断（含线程被解释器收掉前的 KeyboardInterrupt）都不留孤儿：
+        # 未到终态就离开本函数时，先收掉子进程树再往上抛
+        _kill_process_tree(proc)
+        raise
     finally:
+        with _LIVE_CHILDREN_LOCK:
+            _LIVE_CHILDREN.discard(proc)
         t_out.join(timeout=5)
         t_err.join(timeout=5)
 

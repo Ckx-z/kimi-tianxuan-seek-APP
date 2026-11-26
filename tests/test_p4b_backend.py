@@ -91,11 +91,9 @@ class TestNarrativeFallback:
 
 @pytest.fixture()
 def tpl_dir(tmp_path, monkeypatch):
-    """隔离模板目录，内置模板拷入。"""
+    """隔离用户模板目录，保留内置模板的只读路径。"""
     d = tmp_path / "plan_templates"
     d.mkdir()
-    src = plan_templates.TEMPLATES_DIR / "builtin_hou_v3_9.json"
-    (d / "builtin_hou_v3_9.json").write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
     monkeypatch.setattr(plan_templates, "TEMPLATES_DIR", d)
     return d
 

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import sqlite3
 import time
@@ -357,13 +358,37 @@ def migrate_from_files(conn: sqlite3.Connection, *, backup: bool = True) -> dict
 
     # 2) 附件（paper_id 冗余保存：即使 items 无该文献也不丢）
     n_att = 0
+    seen_file_ids = set()
     for rec in _read_jsonl(root / "pdfs_index.jsonl"):
         pid = str(rec.get("paper_id") or "")
+        fid = rec.get("file_id")
+        if not isinstance(fid, str) or not fid.strip():
+            raise ValueError('Attachment source index has no valid file_id')
+        if fid in seen_file_ids:
+            raise ValueError(f'Duplicate attachment file_id in source index: {fid}')
+        seen_file_ids.add(fid)
+        role = rec.get("role") or "main"
+        path = str(rec.get("path") or "")
+        checksum = rec.get("sha1")
+        existing = conn.execute(
+            'SELECT paper_id,role,filename,path,sha1 FROM attachments WHERE file_id=?',
+            (fid,)).fetchone()
+        if existing is not None:
+            if tuple(existing[:4]) != (pid, role, rec.get('filename'), path) or \
+                    (existing['sha1'] is not None and existing['sha1'] != checksum):
+                raise ValueError(f'Existing attachment identity conflicts with source index: {fid}')
+            n_att += 1
+            continue
+        if checksum and conn.execute('SELECT 1 FROM attachments WHERE sha1=?', (checksum,)).fetchone():
+            # The legacy mirror has a global UNIQUE(sha1). Keep every file_id
+            # association; its real checksum remains in authoritative JSONL.
+            # NULL explicitly denotes an unrepresented mirror checksum.
+            checksum = None
         conn.execute(
-            "INSERT OR IGNORE INTO attachments(file_id,item_id,paper_id,role,filename,"
+            "INSERT INTO attachments(file_id,item_id,paper_id,role,filename,"
             "path,sha1,size,pages,chars,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (rec.get("file_id"), _item_id(conn, pid), pid, rec.get("role") or "main",
-             rec.get("filename"), str(rec.get("path") or ""), rec.get("sha1"),
+            (fid, _item_id(conn, pid), pid, role,
+             rec.get("filename"), path, checksum,
              rec.get("size"), rec.get("pages"), rec.get("chars"),
              rec.get("uploaded_at")))
         n_att += 1
@@ -541,6 +566,49 @@ def _fts_refresh(conn: sqlite3.Connection, paper_id: str) -> None:
          row["tags"] or ""))
 
 
+_CATALOGUE_FIELDS = ("catalogue_number", "catalogue_numbers", "source_folders", "attachment_status",
+                     "catalogue_batch")
+
+
+def _extra_metadata(raw) -> dict:
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        value = json.loads(raw or "{}")
+        return value if isinstance(value, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _paper_catalogue_fields(row: dict) -> dict:
+    """Expose archive numbering without changing the scientific paper identity."""
+    extra = _extra_metadata(row.get("extra_json"))
+    result = {"legacy_paper_id": str(row["paper_id"])}
+    if "catalogue_number" in extra:
+        number = extra["catalogue_number"]
+        result["catalogue_number"] = number if type(number) is int and number > 0 else None
+    if "catalogue_numbers" in extra:
+        numbers = extra["catalogue_numbers"]
+        result["catalogue_numbers"] = sorted({n for n in numbers if type(n) is int and n > 0}) if isinstance(numbers, list) else []
+    for field in ("source_folders", "attachment_status", "catalogue_batch"):
+        if field in extra:
+            result[field] = extra[field]
+    from .identity_views import policy_summary
+    policy = policy_summary(str(row['paper_id']))
+    if policy is not None:
+        result['identity_policy'] = policy
+    return result
+
+
+def _merged_paper_extra(entry: dict, previous=None) -> str:
+    extra = _extra_metadata(previous)
+    extra.update(_extra_metadata(entry.get("extra_json")))
+    for field in _CATALOGUE_FIELDS:
+        if field in entry:
+            extra[field] = entry[field]
+    return json.dumps(extra, ensure_ascii=False)
+
+
 def upsert_paper(conn: sqlite3.Connection, paper_id: str, entry: dict,
                  *, commit: bool = True) -> dict:
     """插入或更新文献（元数据）。返回 DB 行。"""
@@ -549,8 +617,9 @@ def upsert_paper(conn: sqlite3.Connection, paper_id: str, entry: dict,
     authors_json = (json.dumps(authors, ensure_ascii=False)
                     if isinstance(authors, list)
                     else (entry.get("authors_json") or "[]"))
-    row = conn.execute("SELECT id, key, version FROM items WHERE paper_id=?",
+    row = conn.execute("SELECT id, key, version, extra_json FROM items WHERE paper_id=?",
                        (pid,)).fetchone()
+    extra_json = _merged_paper_extra(entry, row["extra_json"] if row else None)
     now = _now()
     if row is None:
         cur = conn.execute(
@@ -561,7 +630,7 @@ def upsert_paper(conn: sqlite3.Connection, paper_id: str, entry: dict,
              entry.get("title") or "", entry.get("abstract") or "",
              entry.get("journal") or "", entry.get("year"), entry.get("doi") or "",
              entry.get("url") or "", authors_json, entry.get("source") or "builtin",
-             entry.get("extra_json") or "{}",
+             extra_json,
              entry.get("added_at") or now, now))
         item_id = int(cur.lastrowid or 0)
     else:
@@ -577,7 +646,7 @@ def upsert_paper(conn: sqlite3.Connection, paper_id: str, entry: dict,
             (entry.get("title") or "", entry.get("abstract") or "",
              entry.get("journal") or "", entry.get("year"),
              entry.get("doi") or "", entry.get("url") or "", authors_json,
-             entry.get("source") or "", entry.get("extra_json") or "{}",
+             entry.get("source") or "", extra_json,
              now, item_id))
     _fts_refresh(conn, pid)
     if commit:
@@ -614,6 +683,7 @@ def get_paper(conn: sqlite3.Connection, paper_id: str) -> dict | None:
     if row is None:
         return None
     out = dict(row)
+    out.update(_paper_catalogue_fields(out))
     try:
         out["authors"] = json.loads(out.pop("authors_json") or "[]")
     except Exception:
@@ -625,8 +695,21 @@ def get_paper(conn: sqlite3.Connection, paper_id: str) -> dict | None:
     return out
 
 
+# CASE guards keep old or malformed extra_json readable. Archive numbers are
+# positive JSON integers; absent values sort after numbered papers in both orders.
+_CATALOGUE_NUMBER_SQL = ("CASE WHEN json_valid(i.extra_json) THEN CASE WHEN "
+    "json_type(i.extra_json,'$.catalogue_number')='integer' AND "
+    "json_extract(i.extra_json,'$.catalogue_number')>0 THEN "
+    "json_extract(i.extra_json,'$.catalogue_number') END END")
+_CATALOGUE_ARRAY_SQL = ("CASE WHEN json_valid(i.extra_json) THEN CASE WHEN "
+    "json_type(i.extra_json,'$.catalogue_numbers')='array' THEN "
+    "json_extract(i.extra_json,'$.catalogue_numbers') ELSE '[]' END ELSE '[]' END")
+_CATALOGUE_ABSENT_SQL = ("CASE WHEN json_valid(i.extra_json) THEN "
+    "json_type(i.extra_json,'$.catalogue_number') IS NULL AND "
+    "json_type(i.extra_json,'$.catalogue_numbers') IS NULL ELSE 1 END")
 _SORT_COLUMNS = {"year": "i.year", "added_at": "i.added_at", "title": "i.title",
-                 "updated_at": "i.updated_at", "paper_id": "CAST(i.paper_id AS INTEGER)"}
+                 "updated_at": "i.updated_at", "paper_id": "CAST(i.paper_id AS INTEGER)",
+                 "catalogue_number": _CATALOGUE_NUMBER_SQL}
 
 
 def search_papers(conn: sqlite3.Connection, *, q: str = "", limit: int = 50,
@@ -636,7 +719,17 @@ def search_papers(conn: sqlite3.Connection, *, q: str = "", limit: int = 50,
     """服务端检索（借鉴 Zotero local API 的 q/limit/start/sort/tag/collection）。"""
     where = ["i.deleted_at IS NULL"]
     params: list = []
-    if q:
+    number_query = re.fullmatch(r"(?:文献\s*#?|编号\s*#?|#)?\s*([0-9]+)", str(q).strip())
+    if number_query:
+        number = int(number_query.group(1))
+        if number > 2**63 - 1:
+            where.append("0")
+        else:
+            where.append(f"({_CATALOGUE_NUMBER_SQL}=? OR EXISTS(SELECT 1 FROM "
+                         f"json_each({_CATALOGUE_ARRAY_SQL}) AS cn WHERE cn.type='integer' "
+                         f"AND cn.value=?) OR ({_CATALOGUE_ABSENT_SQL} AND i.paper_id=?))")
+            params.extend((number, number, str(number)))
+    elif q:
         # FTS5 优先；查询语法异常时回退 LIKE
         try:
             rows = conn.execute(
@@ -671,13 +764,13 @@ def search_papers(conn: sqlite3.Connection, *, q: str = "", limit: int = 50,
     col = _SORT_COLUMNS.get(sort, _SORT_COLUMNS["paper_id"])
     order = "ASC" if str(direction).lower() == "asc" else "DESC"
     # NULL 一律排最后（否则 year 全空的条目会霸占「按年份倒序」的首页）
-    nulls_last = f"({col} IS NULL), {col} {order}"
+    nulls_last = f"({col} IS NULL), {col} {order}, CAST(i.paper_id AS INTEGER), i.paper_id"
     total = conn.execute(
         f"SELECT COUNT(*) c FROM items i WHERE {clause}", params).fetchone()["c"]
     # v1.9.8 R1：列表行附带**解析状态**（摘要/结构化条目/文献图片 三项），
     # 供中栏显示徽标，并作为 R2「读后入库 / 补缺解析」的判定依据。
     rows = conn.execute(
-        f"SELECT i.paper_id,i.title,i.journal,i.year,i.doi,i.source,i.added_at,"
+        f"SELECT i.paper_id,i.title,i.journal,i.year,i.doi,i.source,i.added_at,i.extra_json,"
         f" (SELECT COUNT(*) FROM entries e WHERE e.item_id=i.id) AS entries_count,"
         f" (SELECT COUNT(*) FROM figures f WHERE f.item_id=i.id) AS figures_count,"
         f" (SELECT COUNT(*) FROM attachments a WHERE a.item_id=i.id) AS attachments_count,"
@@ -687,6 +780,7 @@ def search_papers(conn: sqlite3.Connection, *, q: str = "", limit: int = 50,
     papers = []
     for r in rows:
         d = dict(r)
+        d.update(_paper_catalogue_fields(d))
         has_abs = bool(d.pop("has_abstract", 0))
         done = sum((has_abs, d["entries_count"] > 0, d["figures_count"] > 0))
         d["has_abstract"] = has_abs

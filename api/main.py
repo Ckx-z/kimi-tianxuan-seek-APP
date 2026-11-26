@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .routers import (assistant, dft, diary, favorite_folders, favorites,
+from .routers import (assistant, catalogue, dft, diary, evidence_review, favorite_folders, favorites, identity,
                       gnn_feedback, iterate, library, literature, llm, monomers,
                       plan, predict, records)
 
@@ -89,7 +89,7 @@ app.add_middleware(
 for r in (predict.router, favorites.router, favorite_folders.router,
           records.router, monomers.router, plan.router, llm.router,
           iterate.router, assistant.router, dft.router, literature.router,
-          gnn_feedback.router, library.router, diary.router):
+          gnn_feedback.router, library.router, catalogue.router, identity.router, evidence_review.router, diary.router):
     app.include_router(r)
 
 

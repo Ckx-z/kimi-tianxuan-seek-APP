@@ -17,6 +17,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import ProcessPanel from './ProcessPanel';
+import RecordLinks from './RecordLinks';
 import {
   CONDITION_LABELS,
   OUTCOME_META,
@@ -183,6 +184,9 @@ export default function RecordDetailDialog({
                   {rec.mistakes || '—'}
                 </p>
               </div>
+              {/* 讨论关联（v2.2.0.2）：文献 / DFT / 收藏 / 打分 chip，可点击跳转；
+                  字段缺失（老记录）时 RecordLinks 返回 null，整块不显示 */}
+              <RecordLinks rec={rec} variant="detail" />
               {rec.prediction_snapshot && rec.prediction_snapshot.score != null && (
                 <div className="rounded-lg border border-gold/50 bg-gold-muted px-3 py-2 text-sm">
                   <span className="font-medium">预测快照：</span>
