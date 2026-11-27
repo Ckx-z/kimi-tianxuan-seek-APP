@@ -50,19 +50,19 @@ def parse_xyz_coords(xyz: str) -> list[str]:
         parts = ln.split()
         if len(parts) < 4:
             raise DftExportError(f"坐标行格式不完整：{ln!r}")
-    return coords
+    return [" ".join(line.split()[:4]) for line in coords]
 
 
 # Gaussian 标题段注释：说明来源与电荷/自旋多重度需自行检查
 _GAUSSIAN_TITLE = (
-    "COF monomer complex geometry from xTB ({source}) / 由 COF 科研助手导出。\n"
+    "COF monomer complex geometry ({source}) / 由 COF 科研助手导出。\n"
     "默认电荷 0、自旋多重度 1（0 1）；提交前请自行检查电荷与自旋多重度，\n"
     "必要时调整基组/溶剂模型（当前路由行为 b3lyp/6-31g(d) scrf=smd）。\n"
     "方法引用：\n"
     + "\n".join("  " + ln for ln in _EXPORT_REF_LINES))
 
 _ORCA_HEADER_COMMENT = (
-    "# COF monomer complex geometry from xTB ({source}) / 由 COF 科研助手导出\n"
+    "# COF monomer complex geometry ({source}) / 由 COF 科研助手导出\n"
     "# 默认电荷 0、自旋多重度 1；提交前请自行检查电荷与自旋多重度\n"
     "# 方法引用：\n"
     + "\n".join("#   " + ln for ln in _EXPORT_REF_LINES))

@@ -87,6 +87,41 @@ export interface DftXRequest {
   custom_smiles?: string | null;
 }
 
+export interface DftGeometry {
+  source: 'sampled' | 'external' | 'single_guess';
+  level: 'gfn2' | 'gfnff' | 'psi4' | null;
+  status: 'converged' | 'single_point';
+  initial_xyz: string;
+  preoptimized_xyz?: string;
+  selected_pose?: string;
+  contact: 'associated' | 'separated';
+  min_contact_angstrom: number;
+  vdw_gap_angstrom: number;
+}
+
+export interface DftSampling {
+  n_samples: number;
+  best_kind: string;
+  screen_level: string;
+  relaxations?: {
+    id: string;
+    kind: string;
+    status: 'converged' | 'failed';
+    contact?: DftGeometry['contact'];
+    e_hartree?: number;
+    xyz?: string;
+    initial_xyz?: string;
+    error?: string;
+  }[];
+  psi4_review?: {
+    method: DftMethod;
+    selected_pose: string;
+    limit: number;
+    complete: boolean;
+    entries: { id: string; status: 'scored' | 'failed'; e_cp_kj?: number; error?: string }[];
+  };
+}
+
 export interface DftResult {
   /** 计算后端：缺省（旧缓存/旧历史）视为 xtb */
   backend?: DftBackend;
@@ -119,6 +154,9 @@ export interface DftResult {
   atom_budget?: { dimer: number; x: number; complex: number } | null;
   complex_xyz: string;
   fragment_ranges?: DftFragmentRanges | null;
+  geometry?: DftGeometry | null;
+  sampling?: DftSampling | null;
+  energy_definition?: 'relaxed_fragments' | 'counterpoise_interaction' | null;
   elapsed_sec: number;
   cached: boolean;
   favorite: DftFavoriteInfo | null;
@@ -159,6 +197,9 @@ export interface DftJobInput {
   amine2_smiles?: string | null;
   custom_smiles?: string | null;
   n_samples?: number | null;
+  optimize?: boolean | null;
+  psi4_candidates?: number | null;
+  with_props?: boolean | null;
 }
 
 export interface DftJob {
@@ -196,6 +237,7 @@ export interface DftJobRequest {
   n_samples?: number;
   /** 仅 psi4：是否 Psi4 全几何优化（缺省 false——单点 CP 提速） */
   optimize?: boolean;
+  psi4_candidates?: number;
   /** 仅 psi4：并行线程数（缺省=后端配置/环境变量/24） */
   threads?: number;
   /** 仅 psi4：是否计算片段单点/复合物性质/fchk（缺省 true；false=仅结合能，跳过 3 次 SCF 大幅提速） */
@@ -231,6 +273,10 @@ export interface DftHistoryEntry {
   energies_hartree?: DftResult['energies_hartree'];
   complex_xyz?: string;
   fragment_ranges?: DftFragmentRanges | null;
+  geometry?: DftResult['geometry'];
+  sampling?: DftResult['sampling'];
+  energy_definition?: DftResult['energy_definition'];
+  psi4_detail?: DftResult['psi4_detail'];
   elapsed_sec?: number;
 }
 
@@ -284,6 +330,8 @@ export interface DftDraft {
   backend?: DftBackend;
   psi4Method?: DftMethod;
   psi4Threads?: number;
+  psi4Optimize?: boolean;
+  psi4Rescore?: boolean;
   withProps?: boolean;
   currentJobId?: string | null;
 }
@@ -339,7 +387,7 @@ export const fetchDftSolvents = async (): Promise<DftSolvent[]> => {
 
 /** 各计算后端可用状态（静默：选择器初始化与安装后轮询检测用） */
 export const fetchDftBackends = async (): Promise<DftBackendsResponse['backends']> => {
-  const data = await request<DftBackendsResponse>('/backends', { silent: true });
+  const data = await request<DftBackendsResponse>('/backends?include_conformers=false', { silent: true });
   return data.backends;
 };
 
@@ -373,6 +421,8 @@ export interface ConformerItem {
 
 /** 复合物（A···B）低能构象（v1.5.2：xyz 为 A+B 组合体，含片段区间） */
 export interface ComplexConformerItem extends ConformerItem {
+  energy_method?: 'gfn2' | 'uff';
+  optimization_level?: 'gfn2' | 'gfnff' | null;
   fragment_ranges?: DftFragmentRanges | null;
 }
 
@@ -490,35 +540,17 @@ export async function fetchDftCitations(): Promise<{
   };
 }
 
-/**
- * 导出 Gaussian(.gjf) / ORCA(.inp) 输入文件并触发浏览器下载。
- * jobId 缺省（历史回显等无任务场景）时先按结果的 X 原始参数重建任务——
- * 缓存命中会立即 done，仅借其 job_id 调后端导出端点，保证导出格式单一来源（后端生成）。
- */
+/** 导出当前结果坐标，历史记录与进行中的任务使用同一格式。 */
 export async function exportDftInput(
   result: DftResult,
   format: DftExportFormat,
-  jobId?: string | null,
 ): Promise<void> {
-  let id = jobId || null;
-  if (!id) {
-    const job = await createDftJob({
-      mode: result.mode ?? 'dimer',
-      ald_smiles: result.smiles_a,
-      amine_smiles: result.smiles_b,
-      x_type: result.x_type ?? undefined,
-      solvent_id: result.x_request?.solvent_id ?? undefined,
-      ald2_smiles: result.x_request?.ald2_smiles ?? undefined,
-      amine2_smiles: result.x_request?.amine2_smiles ?? undefined,
-      custom_smiles: result.x_request?.custom_smiles ?? undefined,
-      method: result.method,
-      backend: result.backend ?? 'xtb',
-    });
-    id = job.job_id;
-  }
   let res: Response;
   try {
-    res = await fetch(`${BASE}/jobs/${encodeURIComponent(id)}/export?format=${format}`);
+    res = await fetch(`${BASE}/export?format=${format}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ xyz: result.complex_xyz, method: result.method }),
+    });
   } catch {
     const err = new BackendUnavailableError();
     toast.error(err.message);

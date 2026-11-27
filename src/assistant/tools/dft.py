@@ -16,11 +16,9 @@ from __future__ import annotations
 import time
 
 try:
-    from src.dft import cache as dft_cache
     from src.dft import engine, jobs
     from src.dft import log as dft_log
 except ImportError:  # pragma: no cover
-    from dft import cache as dft_cache  # type: ignore
     from dft import engine, jobs  # type: ignore
     from dft import log as dft_log  # type: ignore
 
@@ -72,8 +70,7 @@ def _lookup_done(canon_a: str, canon_b: str, method: str) -> dict | None:
         from dft import dimer as _dimer_mod  # type: ignore
     try:
         dim = _dimer_mod.make_dimer(canon_a, canon_b)
-        hit = dft_cache.load_cache(
-            dft_cache.cache_key(dim["smiles"], "self_stack", method))
+        hit = jobs.load_self_stack_cache(dim["smiles"], method)
     except Exception:
         hit = None
     if hit is not None:
@@ -88,6 +85,8 @@ def _lookup_done(canon_a: str, canon_b: str, method: str) -> dict | None:
     want = sorted([canon_a, canon_b])
     for e in entries:
         if e.get("status") != "done" or e.get("method") != method:
+            continue
+        if e.get("mode", "dimer") != "dimer" or e.get("x_type") not in (None, "self_stack"):
             continue
         pair = sorted([str(e.get("smiles_a") or ""), str(e.get("smiles_b") or "")])
         if pair == want:

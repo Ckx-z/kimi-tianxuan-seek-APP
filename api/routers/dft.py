@@ -21,7 +21,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import PlainTextResponse
 
 from ..schemas import (ConformerComplex, ConformerGenerate, ConformerManual,
@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
 
 try:
     from src.dft import dimer as dimer_mod
-    from src.dft import engine, jobs
+    from src.dft import engine, geometry, jobs
     from src.dft import citations as dft_citations
     from src.dft import export as dft_export
     from src.dft import log as dft_log
@@ -43,7 +43,7 @@ try:
     from src.dft import cache as dft_cache
 except ImportError:  # pragma: no cover - src 直接在 sys.path 时
     from dft import dimer as dimer_mod  # type: ignore
-    from dft import engine, jobs  # type: ignore
+    from dft import engine, geometry, jobs  # type: ignore
     from dft import citations as dft_citations  # type: ignore
     from dft import export as dft_export  # type: ignore
     from dft import log as dft_log  # type: ignore
@@ -77,6 +77,9 @@ def _public_job(job: dict) -> dict:
             "amine2_smiles": job.get("amine2_smiles"),
             "custom_smiles": job.get("custom_smiles"),
             "n_samples": job.get("n_samples"),
+            "optimize": job.get("optimize"),
+            "psi4_candidates": job.get("psi4_candidates"),
+            "with_props": job.get("with_props"),
         },
     }
 
@@ -125,10 +128,12 @@ def create_dft_job(req: DftJobCreate):
             raise HTTPException(400, f"分子 A 的 SMILES 无法解析：{ald[:80]}")
         if engine.canonicalize_smiles(amine) is None:
             raise HTTPException(400, f"分子 B 的 SMILES 无法解析：{amine[:80]}")
+        _check_fragments(ald, amine, req.complex_xyz)
         _check_backend_available(backend)
         job = jobs.create_job(ald, amine, method, mode="pair", backend=backend,
                               n_samples=req.n_samples,
                               optimize=req.optimize, threads=req.threads,
+                              psi4_candidates=req.psi4_candidates,
                               with_props=req.with_props,
                               complex_xyz=req.complex_xyz)
         return _public_job(job)
@@ -146,12 +151,13 @@ def create_dft_job(req: DftJobCreate):
     except dimer_mod.DimerError as exc:
         raise HTTPException(400, f"二聚体生成失败：{exc}")
     try:
-        engine.resolve_x(
+        x_smiles, _, _ = engine.resolve_x(
             req.x_type, dim["smiles"], solvent_id=req.solvent_id,
             ald2_smiles=req.ald2_smiles, amine2_smiles=req.amine2_smiles,
             custom_smiles=req.custom_smiles)
     except engine.DftError as exc:
         raise HTTPException(400, str(exc))
+    _check_fragments(dim["smiles"], x_smiles, req.complex_xyz)
 
     _check_backend_available(backend)
     job = jobs.create_job(
@@ -160,9 +166,17 @@ def create_dft_job(req: DftJobCreate):
         amine2_smiles=req.amine2_smiles, custom_smiles=req.custom_smiles,
         backend=backend, n_samples=req.n_samples,
         optimize=req.optimize, threads=req.threads,
+        psi4_candidates=req.psi4_candidates,
         with_props=req.with_props,
         complex_xyz=req.complex_xyz)
     return _public_job(job)
+
+
+def _check_fragments(smiles_a: str, smiles_b: str, xyz: str | None) -> None:
+    try:
+        engine.fragment_atom_counts(smiles_a, smiles_b, xyz)
+    except engine.DftError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _check_backend_available(backend: str) -> None:
@@ -386,10 +400,10 @@ def dft_citations_endpoint():
 
 
 @router.get("/backends")
-def dft_backends():
+def dft_backends(include_conformers: bool = True):
     """各计算后端的可用状态（前端后端选择器与 Psi4 安装引导用）。"""
     det = psi4_backend.detect_psi4()
-    return {
+    response = {
         "backends": {
             "xtb": {
                 "installed": engine.xtb_binary() is not None,
@@ -415,9 +429,10 @@ def dft_backends():
                 "reason": det["reason"],
             },
         },
-        # 构象采样引擎可用性（v1.5.0：前端「构象来源」选择器用）
-        "conformer_engines": dft_conformers.conformer_engines(),
     }
+    if include_conformers:
+        response["conformer_engines"] = dft_conformers.conformer_engines()
+    return response
 
 
 @router.get("/solvents")
@@ -538,7 +553,8 @@ def delete_dft_cache(req: DftJobCreate):
         solvent_id=req.solvent_id, ald2_smiles=req.ald2_smiles,
         amine2_smiles=req.amine2_smiles, custom_smiles=req.custom_smiles,
         mode=mode, backend=backend, n_samples=req.n_samples,
-        with_props=req.with_props)
+        with_props=req.with_props, optimize=req.optimize, complex_xyz=req.complex_xyz,
+        psi4_candidates=req.psi4_candidates)
     if probe is None:
         return {"deleted": False, "key": None,
                 "reason": "参数无法规范化，未定位到缓存条目"}
@@ -583,10 +599,23 @@ def export_dft_input(job_id: str, format: str = "gaussian"):
     xyz = result.get("complex_xyz")
     if not xyz:
         raise HTTPException(404, "该任务暂无可用几何（未完成或已失败）")
-    method = result.get("method") or job.get("method") or ""
+    return _export_geometry(format, xyz, result.get("method") or job.get("method") or "")
+
+
+@router.post("/export")
+def export_saved_geometry(xyz: str = Body(embed=True), method: str = Body(default=""),
+                          format: str = "gaussian"):
+    """Render coordinates already present in a result or history entry."""
+    if method not in engine.METHODS and method not in psi4_backend.PSI4_METHODS:
+        method = ""
+    return _export_geometry(format, xyz, method)
+
+
+def _export_geometry(format: str, xyz: str, method: str) -> PlainTextResponse:
     try:
+        geometry.read_xyz(xyz)
         content = dft_export.build_export(format, xyz, source=method)
-    except dft_export.DftExportError as exc:
+    except ValueError as exc:
         raise HTTPException(400, str(exc))
     filename = dft_export.export_filename(format, method)
     quoted = urllib.parse.quote(filename, encoding="utf-8")

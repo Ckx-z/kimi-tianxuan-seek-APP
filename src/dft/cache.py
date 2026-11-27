@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 try:
     from src import runtime_config
@@ -62,12 +63,22 @@ def load_cache(key: str) -> dict | None:
 
 def save_cache(key: str, result: dict) -> None:
     """写缓存；任何失败静默（缓存不是主流程）。"""
+    temporary = None
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        (CACHE_DIR / f"{key}.json").write_text(
-            json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        with NamedTemporaryFile(dir=CACHE_DIR, suffix=".tmp", mode="w",
+                                encoding="utf-8", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(result, stream, ensure_ascii=False)
+        temporary.replace(CACHE_DIR / f"{key}.json")
     except Exception as exc:
         logger.warning("DFT 缓存写入失败: %s", exc)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("DFT 临时缓存清理失败: %s", exc)
 
 
 def delete_cache(key: str) -> bool:

@@ -155,6 +155,10 @@ function resultFromHistory(h: DftHistoryEntry): DftResult {
     dipole_debye: h.dipole_debye ?? { dimer: null, x: null, complex: null },
     complex_xyz: h.complex_xyz ?? '',
     fragment_ranges: h.fragment_ranges ?? null,
+    geometry: h.geometry,
+    sampling: h.sampling,
+    energy_definition: h.energy_definition,
+    psi4_detail: h.psi4_detail,
     elapsed_sec: h.elapsed_sec ?? 0,
     cached: true,
     favorite: null,
@@ -253,6 +257,8 @@ export default function Dft() {
   const [cancelled, setCancelled] = useState(false);
   /** 仅 psi4：并行线程数（v1.5.1：默认 24；32 核机器大体系 40 分钟级） */
   const [psi4Threads, setPsi4Threads] = useState(24);
+  const [psi4Optimize, setPsi4Optimize] = useState(false);
+  const [psi4Rescore, setPsi4Rescore] = useState(false);
   /** 仅 psi4：是否计算片段单点/复合物性质/fchk（false=仅结合能，跳过 3 次 SCF 大幅提速） */
   const [withProps, setWithProps] = useState(true);
   /** 运行卡已运行时长（秒，每秒跳表，缓解长 SCF 静默的"假死"感知） */
@@ -279,7 +285,12 @@ export default function Dft() {
   /** 构象来源（v1.5.0）：auto（MC 自动初猜，默认）/ manual（手动摆放）/ retrieve（自动检索） */
   const [conformerSource, setConformerSource] = useState<'auto' | 'manual' | 'retrieve'>('auto');
   /** 手动摆放/构象检索选定的复合物几何（提交时注入 complex_xyz） */
-  const [placedXyz, setPlacedXyz] = useState<string | null>(null);
+  const [placement, setPlacement] = useState<{ xyz: string; subject: string; guest: string } | null>(null);
+  const placedXyz = placement?.subject === subjectSmiles && placement.guest === guestSmiles
+    ? placement.xyz : null;
+  const applyPlacement = useCallback((xyz: string | null) => {
+    setPlacement(xyz ? { xyz, subject: subjectSmiles, guest: guestSmiles } : null);
+  }, [subjectSmiles, guestSmiles]);
 
   const refreshHistory = useCallback(() => {
     fetchDftHistory().then(setHistory).catch(() => {});
@@ -432,10 +443,12 @@ export default function Dft() {
     backend,
     psi4Method,
     psi4Threads,
+    psi4Optimize,
+    psi4Rescore,
     withProps,
     currentJobId: jobIdOverride !== undefined ? jobIdOverride : currentJobId,
   }), [mode, monoA, monoB, xType, solventId, monoA2, monoB2, customSmiles,
-      method, backend, psi4Method, psi4Threads, withProps, currentJobId]);
+      method, backend, psi4Method, psi4Threads, psi4Optimize, psi4Rescore, withProps, currentJobId]);
 
   /** 返回页面时恢复任务状态：done 直接展示结果；pending/running 续轮询；
    *  failed/interrupted 展示原因并清空任务引用（参数保留可重提）。 */
@@ -492,6 +505,8 @@ export default function Dft() {
         if (draft.backend) setBackend(draft.backend);
         if (draft.psi4Method) setPsi4Method(draft.psi4Method);
         if (draft.psi4Threads) setPsi4Threads(draft.psi4Threads);
+        if (draft.psi4Optimize !== undefined) setPsi4Optimize(draft.psi4Optimize);
+        if (draft.psi4Rescore !== undefined) setPsi4Rescore(draft.psi4Rescore);
         if (draft.withProps !== undefined) setWithProps(draft.withProps);
         if (draft.currentJobId) void resumeJob(draft.currentJobId);
       })
@@ -529,6 +544,8 @@ export default function Dft() {
         method: isPsi4 ? psi4Method : method,
         backend,
         threads: isPsi4 ? psi4Threads : undefined,
+        optimize: isPsi4 ? psi4Optimize : undefined,
+        psi4_candidates: isPsi4 && psi4Rescore && !placedXyz ? 3 : undefined,
         with_props: isPsi4 ? withProps : undefined,
         complex_xyz: placedXyz ?? undefined,
       }
@@ -543,11 +560,13 @@ export default function Dft() {
         method: isPsi4 ? psi4Method : method,
         backend,
         threads: isPsi4 ? psi4Threads : undefined,
+        optimize: isPsi4 ? psi4Optimize : undefined,
+        psi4_candidates: isPsi4 && psi4Rescore && !placedXyz ? 3 : undefined,
         with_props: isPsi4 ? withProps : undefined,
         complex_xyz: placedXyz ?? undefined,
       }
   ), [isPair, monoA.smiles, monoB.smiles, isPsi4, psi4Method, method, backend,
-      psi4Threads, withProps, placedXyz, xType, solventId, monoA2.smiles,
+      psi4Threads, psi4Optimize, psi4Rescore, withProps, placedXyz, xType, solventId, monoA2.smiles,
       monoB2.smiles, customSmiles]);
 
   /** 提交计算 */
@@ -618,11 +637,7 @@ export default function Dft() {
     }
     setClearingCache(true);
     try {
-      const payload = buildRequestPayload();
-      const res = await clearDftResultCache({
-        ...payload,
-        complex_xyz: undefined,  // 缓存 key 不含 complex_xyz，删缓存与几何无关
-      });
+      const res = await clearDftResultCache(buildRequestPayload());
       if (res.deleted) {
         toast.success('该组合的缓存结果已删除，重新提交将触发真实重算');
         setResult(null);
@@ -769,7 +784,7 @@ export default function Dft() {
           ald2_smiles: result.x_request?.ald2_smiles ?? undefined,
           amine2_smiles: result.x_request?.amine2_smiles ?? undefined,
           custom_smiles: result.x_request?.custom_smiles ?? undefined,
-          with_props: isPsi4 ? withProps : undefined,
+          optimize: result.backend === 'psi4' && result.geometry ? result.geometry.status === 'converged' : undefined,
         },
       });
       toast.success('已保存到收藏的 DFT 记录（条件相同则更新原记录）');
@@ -801,14 +816,19 @@ export default function Dft() {
     }
   };
 
-  /** 历史点击：回显输入与结果（无任务 id，导出时会借缓存命中任务） */
+  /** 历史点击：回显输入与保存的几何。 */
   const handleHistoryClick = (h: DftHistoryEntry) => {
+    setPlacement(null);
+    setConformerSource('auto');
+    setPsi4Optimize(h.backend === 'psi4' && h.geometry?.status === 'converged');
+    setPsi4Rescore(Boolean(h.sampling?.psi4_review));
     setMode(h.mode ?? 'dimer');
     setBackend(h.backend ?? 'xtb');
     setMonoA({ smiles: h.smiles_a, name: '' });
     setMonoB({ smiles: h.smiles_b, name: '' });
     if (h.method === 'gfnff' || h.method === 'gfn2') setMethod(h.method);
-    if (h.method === 'wb97xd3bj_svp' || h.method === 'b3lyp_631gdp') setPsi4Method(h.method);
+    if (h.method === 'wb97xd3bj_svp' || h.method === 'b3lyp_631gdp'
+        || h.method === 'wb97xd3bj_svp_quick') setPsi4Method(h.method);
     if (h.x_type) setXType(h.x_type);
     if (h.x_request?.solvent_id) setSolventId(h.x_request.solvent_id);
     if (h.x_request?.ald2_smiles) setMonoA2({ smiles: h.x_request.ald2_smiles, name: '' });
@@ -851,6 +871,9 @@ export default function Dft() {
           if (job.input.ald2_smiles) setMonoA2({ smiles: job.input.ald2_smiles, name: '' });
           if (job.input.amine2_smiles) setMonoB2({ smiles: job.input.amine2_smiles, name: '' });
           if (job.input.custom_smiles) setCustomSmiles(job.input.custom_smiles);
+          if (job.input.optimize != null) setPsi4Optimize(job.input.optimize);
+          setPsi4Rescore((job.input.psi4_candidates ?? 1) > 1);
+          if (job.input.with_props != null) setWithProps(job.input.with_props);
         }
         if ((job.backend ?? 'xtb') === 'psi4') {
           if (job.method === 'wb97xd3bj_svp' || job.method === 'b3lyp_631gdp'
@@ -1117,10 +1140,7 @@ export default function Dft() {
                     <CircleHelp className="h-4 w-4 cursor-help text-muted-foreground" />
                   </TooltipTrigger>
                   <TooltipContent className="max-w-xs text-xs">
-                    xTB 快速档：半经验 GFN2-xTB/GFN-FF，秒级出结果，适合批量筛选与相对比较；
-                    Psi4 精度档：真 DFT（ωB97X-D3BJ/def2-SVP 或 B3LYP/6-31G(d,p) 文献口径），
-                    结合能做 BSSE counterpoise 校正，分钟级耗时，结果带 fchk 文件可对接 Gaussian 工作流。
-                    两档默认均经 Monte Carlo 多取向采样 + xTB 筛选确定复合物几何。
+                    GFN2-xTB 默认按结合位点生成初猜，最多精修三个候选。Psi4 可对入选构型做单点计算或继续弛豫，两种方式均报告 CP 校正的相互作用能。
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
@@ -1260,19 +1280,36 @@ export default function Dft() {
                     disabled={running}
                     onCheckedChange={(v) => setWithProps(v === true)}
                   />
-                  计算片段性质/能隙/偶极/fchk（取消勾选=仅结合能，跳过 3 次 SCF，约再快一半）
+                  计算片段能量、能隙、偶极矩和 fchk
+                </label>
+                <label className="flex items-center gap-2 text-xs" htmlFor="psi4-optimize">
+                  <Checkbox
+                    id="psi4-optimize"
+                    checked={psi4Optimize}
+                    disabled={running}
+                    onCheckedChange={(v) => setPsi4Optimize(v === true)}
+                  />
+                  用 Psi4 弛豫入选构型
+                </label>
+                <label className="flex items-center gap-2 text-xs" htmlFor="psi4-rescore">
+                  <Checkbox
+                    id="psi4-rescore"
+                    checked={psi4Rescore && !placedXyz}
+                    disabled={running || !!placedXyz}
+                    onCheckedChange={(v) => setPsi4Rescore(v === true)}
+                  />
+                  用 Psi4 单点复评最多 3 个自动构型
                 </label>
               </div>
               {estAtoms?.complex_atom_count != null && estAtoms.complex_atom_count > 90
                 && psi4Method !== 'wb97xd3bj_svp_quick' && (
                 <p className="text-xs text-warning">
-                  ⚡ 复合物约 {estAtoms.complex_atom_count} 个原子：建议改用「批量快速档」或取消「片段性质」
-                  勾选，24 线程下可控制在 40 分钟内完成。
+                  复合物约 {estAtoms.complex_atom_count} 个原子。全弛豫可能明显增加计算时间。
                 </p>
               )}
               <p className="text-xs text-muted-foreground">
-                结合能经 counterpoise（BSSE）校正；复合物几何经 Monte Carlo 多取向采样 + xTB 筛选
-                再以 xTB 预优化。输出含 HOMO-LUMO 能隙、偶极矩与 fchk 检查点文件。
+                {psi4Optimize ? '先用 xTB 筛选与弛豫构型，再对入选构型做 Psi4 弛豫和 CP 校正。'
+                  : '在 xTB 预优化几何上做 Psi4 单点计算，报告 CP 校正的相互作用能。'}
               </p>
             </div>
           )}
@@ -1284,14 +1321,14 @@ export default function Dft() {
               value={conformerSource}
               onValueChange={(v) => {
                 setConformerSource(v as 'auto' | 'manual' | 'retrieve');
-                setPlacedXyz(null);
+                setPlacement(null);
               }}
               disabled={running}
               className="flex flex-wrap gap-4"
             >
               <span className="flex items-center gap-1.5">
                 <RadioGroupItem value="auto" id="cs-auto" />
-                <Label htmlFor="cs-auto" className="text-xs">自动初猜（MC 采样）</Label>
+                <Label htmlFor="cs-auto" className="text-xs">自动生成初猜</Label>
               </span>
               <span className="flex items-center gap-1.5">
                 <RadioGroupItem value="manual" id="cs-manual" />
@@ -1304,23 +1341,25 @@ export default function Dft() {
             </RadioGroup>
             {conformerSource === 'manual' && (
               <DftPlacementPanel
+                key={`${subjectSmiles}|${guestSmiles}`}
                 aSmiles={subjectSmiles}
                 bSmiles={guestSmiles}
                 disabled={running}
-                onApply={setPlacedXyz}
+                onApply={applyPlacement}
               />
             )}
             {conformerSource === 'retrieve' && guestSmiles && (
               <ConformerGallery
+                key={`${subjectSmiles}|${guestSmiles}`}
                 aSmiles={subjectSmiles}
                 bSmiles={guestSmiles}
                 disabled={running}
-                onApply={setPlacedXyz}
+                onApply={applyPlacement}
               />
             )}
             {placedXyz && (
               <p className="text-xs text-muted-foreground">
-                ✓ 已选定外部复合物几何，提交时将跳过自动取向采样，直接按该几何优化计算。
+                将从选定的几何开始计算。
               </p>
             )}
           </div>
@@ -1348,9 +1387,11 @@ export default function Dft() {
             loading={running}
             onClick={handleSubmit}
             disabled={running || !monoA.smiles || !monoB.smiles || (isPsi4 && !psi4Installed)}
-            title={isPsi4 && !psi4Installed ? 'Psi4 精度档环境未安装，请先按上方引导完成安装' : undefined}
+            title={isPsi4 && backends && !psi4Installed ? 'Psi4 精度档环境未安装，请先按上方引导完成安装' : undefined}
           >
-            {running ? '计算中…' : isPsi4 && !psi4Installed ? '开始计算（需先安装 Psi4 精度档）' : '开始计算'}
+            {running ? '计算中…' : isPsi4 && !psi4Installed
+              ? (backends ? '开始计算（需先安装 Psi4 精度档）' : '检测 Psi4 环境中…')
+              : '开始计算'}
           </Button>
 
           {/* 历史计算记录 */}
@@ -1526,7 +1567,18 @@ export default function Dft() {
                   {clearingCache ? '正在清除…' : '清除该结果缓存'}
                 </Button>
               </div>
-              <DftResultPanel result={result} jobId={currentJobId} compare={compareResult} />
+              <DftResultPanel
+                result={result}
+                jobId={currentJobId}
+                compare={compareResult}
+                onUseCandidate={!running && mode === (result.mode ?? 'dimer')
+                  && subjectSmiles === (result.dimer_smiles || result.smiles_a) && guestSmiles === result.x_smiles
+                  ? (xyz) => {
+                    setConformerSource('manual');
+                    applyPlacement(xyz);
+                    toast.info('候选已设为下一次计算的初猜');
+                  } : undefined}
+              />
 
               {/* 收藏联动：v2.20 起 pair（任意双分子）也能收藏 ——
                   收藏后即成为「双分子 DFT 计算特殊档案卡」（含单体信息 + DFT 记录） */}

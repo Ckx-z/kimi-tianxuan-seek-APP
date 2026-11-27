@@ -59,7 +59,7 @@ def fake_xtb_pair(monkeypatch, tmp_path):
     def _fake(xyz_block, args, cwd, timeout):
         calls.append((args, cwd, timeout))
         stdout = {"a": OUT_A, "b": OUT_B, "complex": OUT_C}[cwd.name]
-        opt = FAKE_XYZ if cwd.name == "complex" else None
+        opt = xyz_block if cwd.name == "complex" else None
         return stdout, opt
 
     monkeypatch.setattr(engine, "_run_xtb", _fake)
@@ -113,20 +113,23 @@ class TestPairEngine:
         assert frag["b"][1] == r["complex_atom_count"]
 
     def test_pair_fragment_ranges_match_complex_xyz(self, fake_xtb_pair,
-                                                    tmp_path, monkeypatch):
-        """无 xtbopt.xyz 时退回初猜 xyz，片段区间与初猜原子序仍一致。"""
-        def _no_opt(xyz_block, args, cwd, timeout):
-            stdout = {"a": OUT_A, "b": OUT_B, "complex": OUT_C}[cwd.name]
-            return stdout, None  # 无 xtbopt.xyz → 用初猜 xyz
-        monkeypatch.setattr(engine, "_run_xtb", _no_opt)
+                                                    tmp_path):
         r = engine.compute_pair_binding(
-            BENZENE, FORMALDEHYDE, method="gfn2", jobs_root=tmp_path,
-            n_samples=1)
+            BENZENE, FORMALDEHYDE, method="gfn2", jobs_root=tmp_path, n_samples=1)
         frag = r["fragment_ranges"]
         assert frag["a"] == [0, 12]
         assert frag["b"] == [12, 16]
-        # 初猜 xyz 的总原子数与区间右端一致
         assert engine._xyz_atom_count(r["complex_xyz"]) == frag["b"][1]
+
+    def test_pair_missing_optimized_xyz_fails(self, fake_xtb_pair, tmp_path, monkeypatch):
+        """未产出优化几何时计算失败，避免把初猜呈现为已收敛。"""
+        def _no_opt(xyz_block, args, cwd, timeout):
+            stdout = {"a": OUT_A, "b": OUT_B, "complex": OUT_C}[cwd.name]
+            return stdout, None
+        monkeypatch.setattr(engine, "_run_xtb", _no_opt)
+        with pytest.raises(engine.DftError, match="未给出有效的复合物几何"):
+            engine.compute_pair_binding(BENZENE, FORMALDEHYDE, method="gfn2",
+                                        jobs_root=tmp_path, n_samples=1)
 
     def test_pair_invalid_smiles_a(self, fake_xtb_pair, tmp_path):
         with pytest.raises(engine.DftError, match="分子 A 的 SMILES 无法解析"):

@@ -647,12 +647,11 @@ def lookup_dft_context(aldehyde=None, amine=None, favorite=None):
         if (proj_root / 'src' / 'dft').is_dir() \
                 and str(proj_root) not in sys.path:
             sys.path.append(str(proj_root))
-        from src.dft import cache as _dft_cache
         from src.dft import dimer as _dft_dimer
+        from src.dft import jobs as _dft_jobs
         dim = _dft_dimer.make_dimer(smiles_a, smiles_b)
         for method in ('gfn2', 'gfnff'):
-            key = _dft_cache.cache_key(dim['smiles'], 'self_stack', method)
-            hit = _dft_cache.load_cache(key)
+            hit = _dft_jobs.load_self_stack_cache(dim['smiles'], method)
             if (isinstance(hit, dict)
                     and isinstance(hit.get('e_bind_kcal'), (int, float))):
                 gap = (hit.get('gap_ev') or {}).get('complex')

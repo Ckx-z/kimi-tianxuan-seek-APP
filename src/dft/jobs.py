@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +19,7 @@ from . import cache as dft_cache
 from . import citations
 from . import dimer as dimer_mod
 from . import engine
+from . import geometry
 from . import log as dft_log
 from . import psi4_backend
 
@@ -27,6 +30,7 @@ except ImportError:  # pragma: no cover
 
 # 计算后端：xtb 快速档（默认）| psi4 真 DFT 精度档
 BACKENDS = ("xtb", "psi4")
+logger = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
 _JOBS: dict[str, dict] = {}
@@ -46,17 +50,25 @@ def _job_store_path() -> Path:
 def _persist() -> None:
     """把任务注册表快照写入 dft_jobs.json（尽力而为，失败不影响计算主流程）。"""
     try:
-        with _LOCK:
-            snapshot = dict(_JOBS)
-        path = _job_store_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
         with _PERSIST_LOCK:
+            with _LOCK:
+                snapshot = {job_id: dict(job) for job_id, job in _JOBS.items()}
+            path = _job_store_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(snapshot, ensure_ascii=False),
                            encoding="utf-8")
-            tmp.replace(path)
-    except Exception:
-        pass
+            for attempt in range(4):
+                try:
+                    tmp.replace(path)
+                    break
+                except PermissionError:
+                    # Windows readers briefly hold the destination open during polling.
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.04 * (attempt + 1))
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("DFT 任务状态写入失败: %s", exc)
 
 
 def load_persisted_jobs() -> None:
@@ -123,18 +135,23 @@ def _prune_locked() -> None:
 
 
 def _sampler_tag(backend: str, method: str, n_samples: int | None,
-                 with_props: bool | None = None) -> str | None:
-    """缓存 key 的采样口径标记：gfnff 不采样（None 保持旧格式）；
-    gfn2/psi4 走 MC 采样，按请求采样数区分（None → "mc0" 默认口径）。
-    psi4 的 with_props=False（仅结合能，缺片段性质/fchk）追加 "|noprops"，
-    避免仅结合能结果顶掉完整性质模式的缓存（v1.5.1）。"""
-    if backend == "xtb" and method != "gfn2":
-        tag = None
-    else:
-        tag = f"mc{n_samples if n_samples and n_samples > 0 else 0}"
+                 with_props: bool | None = None, *, optimize: bool | None = None,
+                 complex_xyz: str | None = None, psi4_candidates: int = 1) -> str:
+    """Cache identity of the current geometry and validation protocol."""
+    tags = ["geometry-v3"]
+    if complex_xyz is not None:
+        tags.append(f"xyz:{geometry.xyz_fingerprint(complex_xyz)}")
+    elif backend == "psi4" or method == "gfn2":
+        tags.append(f"samples:{n_samples}" if n_samples is not None else
+                    f"auto:{engine.mc_sample_count()}")
+    if backend == "psi4" and optimize:
+        tags.append("dft-opt")
+    if (backend == "psi4" and complex_xyz is None and n_samples != 1
+            and psi4_candidates > 1):
+        tags.append(f"cp-candidates:{psi4_candidates}")
     if backend == "psi4" and with_props is False:
-        tag = (tag or "mc0") + "|noprops"
-    return tag
+        tags.append("noprops")
+    return "|".join(tags)
 
 
 def create_job(ald_smiles: str, amine_smiles: str, method: str,
@@ -145,7 +162,7 @@ def create_job(ald_smiles: str, amine_smiles: str, method: str,
                optimize: bool | None = None,
                threads: int | None = None,
                with_props: bool | None = None,
-               complex_xyz: str | None = None) -> dict:
+               complex_xyz: str | None = None, *, psi4_candidates: int = 1) -> dict:
     """建任务。缓存命中 → 直接 done；否则 pending 并起后台线程。
 
     mode="pair" 时 ald/amine 参数位复用为分子 A/B，忽略 x_type 相关字段。
@@ -154,8 +171,13 @@ def create_job(ald_smiles: str, amine_smiles: str, method: str,
     optimize：仅 psi4 档——是否做 Psi4 全几何优化（None=后端默认 False，单点提速）。
     threads：仅 psi4 档——并行线程数（None=环境变量/配置/默认 4）。
     complex_xyz：可选外部复合物初猜 xyz（手动摆放/构象采样产物），
-        提供时跳过取向采样与自动初猜（缓存 key 不区分，命中缓存照常返回）。
+        提供时跳过自动初猜，并按完整有序坐标查缓存。
     """
+    probe = _cache_probe_key(ald_smiles, amine_smiles, method, x_type,
+                             solvent_id, ald2_smiles, amine2_smiles,
+                             custom_smiles, mode, backend, n_samples,
+                             with_props=with_props, optimize=optimize,
+                             complex_xyz=complex_xyz, psi4_candidates=psi4_candidates)
     job_id = uuid.uuid4().hex[:16]
     job = {
         "job_id": job_id,
@@ -167,9 +189,11 @@ def create_job(ald_smiles: str, amine_smiles: str, method: str,
         "backend": backend,
         "n_samples": n_samples,
         "optimize": optimize,
+        "psi4_candidates": psi4_candidates,
         "threads": threads,
         "with_props": with_props,
         "complex_xyz": complex_xyz,
+        "cache_key": probe[0] if probe is not None else None,
         "ald_smiles_input": ald_smiles,
         "amine_smiles_input": amine_smiles,
         "x_type": x_type,
@@ -187,12 +211,6 @@ def create_job(ald_smiles: str, amine_smiles: str, method: str,
         _prune_locked()
     _persist()
 
-    # 规范化/二聚体生成失败会在工作线程里变成中文错误；
-    # 这里先算出新口径缓存 key 探缓存
-    probe = _cache_probe_key(ald_smiles, amine_smiles, method, x_type,
-                             solvent_id, ald2_smiles, amine2_smiles,
-                             custom_smiles, mode, backend, n_samples,
-                             with_props=with_props)
     if probe is not None:
         key, canon_ald, canon_amine = probe
         hit = dft_cache.load_cache(key)
@@ -223,7 +241,8 @@ def create_job(ald_smiles: str, amine_smiles: str, method: str,
 def _cache_probe_key(ald_smiles, amine_smiles, method, x_type,
                      solvent_id, ald2_smiles, amine2_smiles,
                      custom_smiles, mode="dimer", backend="xtb",
-                     n_samples=None, with_props=None):
+                     n_samples=None, with_props=None, *, optimize=None,
+                     complex_xyz=None, psi4_candidates=1):
     """尽力算出 (缓存 key, 规范化 A, 规范化 B)；任一步失败返回 None。"""
     try:
         methods = engine.METHODS if backend == "xtb" else psi4_backend.PSI4_METHODS
@@ -231,7 +250,8 @@ def _cache_probe_key(ald_smiles, amine_smiles, method, x_type,
             if backend == "psi4" else method
         if method not in methods:
             return None
-        tag = _sampler_tag(backend, method, n_samples, with_props=with_props)
+        tag = _sampler_tag(backend, method, n_samples, with_props=with_props,
+                           optimize=optimize, complex_xyz=complex_xyz, psi4_candidates=psi4_candidates)
         canon_ald = engine.canonicalize_smiles(ald_smiles)
         canon_amine = engine.canonicalize_smiles(amine_smiles)
         if not canon_ald or not canon_amine:
@@ -262,7 +282,8 @@ def get_job(job_id: str) -> dict | None:
 def probe_cache_key(ald_smiles, amine_smiles, method, x_type="self_stack",
                     solvent_id=None, ald2_smiles=None, amine2_smiles=None,
                     custom_smiles=None, mode="dimer", backend="xtb",
-                    n_samples=None, with_props=None):
+                    n_samples=None, with_props=None, *, optimize=None,
+                    complex_xyz=None, psi4_candidates=1):
     """公开的缓存 key 探测（删除缓存端点用，口径与 create_job 探缓存一致）。
 
     Returns: (key, canon_a, canon_b) 或 None（任一步规范化失败）。
@@ -270,7 +291,18 @@ def probe_cache_key(ald_smiles, amine_smiles, method, x_type="self_stack",
     return _cache_probe_key(ald_smiles, amine_smiles, method, x_type,
                             solvent_id, ald2_smiles, amine2_smiles,
                             custom_smiles, mode, backend, n_samples,
-                            with_props=with_props)
+                            with_props=with_props, optimize=optimize,
+                            complex_xyz=complex_xyz, psi4_candidates=psi4_candidates)
+
+
+def load_self_stack_cache(dimer_smiles: str, method: str) -> dict | None:
+    """Read the current automatic result, with legacy results available to context readers."""
+    current = _sampler_tag("xtb", method, None)
+    for tag in (current, current.replace("geometry-v3", "geometry-v2", 1), None):
+        hit = dft_cache.load_cache(dft_cache.cache_key(dimer_smiles, "self_stack", method, sampler_tag=tag))
+        if hit is not None:
+            return hit
+    return None
 
 
 def cancel_event_for(job_id: str) -> threading.Event:
@@ -320,6 +352,8 @@ def _stage_percent(hint: str) -> int:
     （v1.5.0 修复：如「Psi4 初始化完成」曾误触发 100）。
     """
     text = hint or ""
+    if text.startswith("Psi4 候选单点复评"):
+        return 55
     if any(k in text for k in ("排队", "已提交", "准备计算", "恢复任务", "提交计算")):
         return 3
     if any(k in text for k in ("初猜", "构象", "采样", "摆放", "构造", "筛选")):
@@ -388,6 +422,8 @@ def _run_job(job_id: str) -> None:
                 psi4_kwargs["threads"] = int(job["threads"])
             if job.get("with_props") is not None:
                 psi4_kwargs["with_props"] = bool(job["with_props"])
+            if job.get("psi4_candidates", 1) > 1:
+                psi4_kwargs["psi4_candidates"] = job["psi4_candidates"]
             if mode == "pair":
                 result = psi4_backend.compute_pair_binding_psi4(
                     ald_smiles, amine_smiles, method, on_stage=on_stage,
@@ -429,12 +465,11 @@ def _run_job(job_id: str) -> None:
             result.get("method"), backend=backend,
             sampling=_sampling.get("engine")
             if isinstance(_sampling, dict) else None)
-        key = dft_cache.cache_key(
-            result["smiles_a"] if mode == "pair" else result["dimer_smiles"],
-            result["x_cache_part"], method, mode=mode, backend=backend,
-            sampler_tag=_sampler_tag(backend, method, n_samples,
-                                     with_props=job.get("with_props")))
-        dft_cache.save_cache(key, result)
+        if cancel_ev.is_set():
+            raise engine.JobCancelledError("任务已取消")
+        review = (_sampling or {}).get("psi4_review")
+        if job["cache_key"] is not None and (not review or review["complete"]):
+            dft_cache.save_cache(job["cache_key"], result)
         result["cached"] = False
         # pair 模式无单体组归属，不做收藏联动
         result["favorite"] = None if mode == "pair" else \
@@ -462,6 +497,9 @@ def _run_job(job_id: str) -> None:
             "complex_xyz": result["complex_xyz"],
             "fragment_ranges": result.get("fragment_ranges"),
             "sampling": result.get("sampling"),
+            "geometry": result.get("geometry"),
+            "energy_definition": result.get("energy_definition"),
+            "psi4_detail": result.get("psi4_detail"),
             "elapsed_sec": result["elapsed_sec"],
         })
         with _LOCK:

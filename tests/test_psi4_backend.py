@@ -80,9 +80,12 @@ class TestScriptGeneration:
         s = pb.generate_psi4_script(XYZ_6, 4, optimize=False)
         assert "if False:" in s
 
-    def test_script_same_fragments(self):
-        s = pb.generate_psi4_script(XYZ_6, 3, same_fragments=True)
-        assert "if True:" in s
+    def test_script_properties_use_both_fragments_at_final_geometry(self):
+        s = pb.generate_psi4_script(XYZ_6, 3, optimize=True)
+        assert "mol.geometry().np" in s
+        assert "mol_string(frozen_atoms[:n_a])" in s
+        assert "mol_string(frozen_atoms[n_a:])" in s
+        assert "e_b = psi4.energy(method, molecule=mol_b)" in s
 
     def test_unknown_method_raises(self):
         with pytest.raises(engine.DftError, match="未知的 Psi4 方法档位"):
@@ -181,13 +184,13 @@ class TestCacheTagV151:
                                    with_props=True)
         t2 = dft_jobs._sampler_tag("psi4", "wb97xd3bj_svp_quick", 1,
                                    with_props=False)
-        assert t1 == "mc1"
-        assert t2 == "mc1|noprops"
-        assert t1 != t2
+        assert "samples:1" in t1
+        assert t2 == f"{t1}|noprops"
 
-    def test_xtb_tag_unchanged(self):
-        assert dft_jobs._sampler_tag("xtb", "gfnff", None) is None
-        assert dft_jobs._sampler_tag("xtb", "gfn2", None) == "mc0"
+    def test_xtb_tag_ignores_psi4_properties(self):
+        for method in ("gfnff", "gfn2"):
+            assert dft_jobs._sampler_tag("xtb", method, None, with_props=False) == \
+                dft_jobs._sampler_tag("xtb", method, None)
 
 
 # ---------------------------------------------------------------- 输出解析
@@ -310,7 +313,6 @@ class TestPipeline:
 
         def fake_run(script, cwd, timeout, on_stage=None):
             cwd.mkdir(parents=True, exist_ok=True)
-            (cwd / "complex_opt.xyz").write_text(XYZ_6, encoding="utf-8")
             (cwd / "complex.fchk").write_text("fake fchk", encoding="utf-8")
             if on_stage:
                 on_stage("结合能计算中（counterpoise BSSE 校正）…")
@@ -319,7 +321,7 @@ class TestPipeline:
 
         stages: list[str] = []
         result = pb.compute_binding_psi4(
-            ALD, AMINE, on_stage=stages.append, jobs_root=tmp_path / "jobs")
+            ALD, AMINE, on_stage=stages.append, jobs_root=tmp_path / "jobs", n_samples=1)
         assert result["backend"] == "psi4"
         assert result["method"] == "wb97xd3bj_svp"
         assert "ωB97X" in result["method_label"]
@@ -350,7 +352,7 @@ class TestPipeline:
         monkeypatch.setattr(pb, "_run_psi4_script", fake_run)
 
         result = pb.compute_pair_binding_psi4(
-            "c1ccccc1", "Oc1ccccc1", jobs_root=tmp_path / "jobs")
+            "c1ccccc1", "Oc1ccccc1", jobs_root=tmp_path / "jobs", n_samples=1)
         assert result["mode"] == "pair"
         assert result["backend"] == "psi4"
         assert result["dimer_smiles"] is None
@@ -427,14 +429,22 @@ def client():
 
 @pytest.fixture()
 def sandbox(tmp_path, monkeypatch):
-    """隔离缓存/历史/收藏目录 + 假 xTB/Psi4 引擎；返回调用记录 dict。"""
+    """隔离缓存/历史/收藏目录 + 假 xTB/Psi4 引擎；返回调用记录 dict。
+
+    v2.2.0.1（真实 psi4 泄漏事故驱动）：
+      · `detect_psi4` 的解释器指向 `sys.executable`——即使某条路径漏打桩，
+        也只会用测试解释器跑（`import psi4` 失败），绝不会起真实 psi4 计算；
+      · `compute_binding_psi4` 与 `compute_pair_binding_psi4` **两个**后端入口
+        都打桩（此前只打了 dimer 那个，pair 模式是缺口）；
+      · teardown 等本用例建的任务全部到终态，任务线程绝不跨过 monkeypatch 回滚。
+    """
     monkeypatch.setattr(dft_cache, "CACHE_DIR", tmp_path / "dft_cache")
     monkeypatch.setattr(dft_log, "LOG_PATH", tmp_path / "dft_log.jsonl")
     monkeypatch.setattr(fav_store, "FAVORITES_DIR", tmp_path / "favorites")
     monkeypatch.setattr(engine, "xtb_binary", lambda: tmp_path / "xtb.exe")
     monkeypatch.setattr(pb, "detect_psi4", lambda: {
         "installed": True, "version": "1.11",
-        "path": "E:/ANACONDA/envs/psi4-env/python.exe", "reason": "ok"})
+        "path": sys.executable, "reason": "ok"})
     calls = {"xtb": [], "psi4": []}
 
     def _fake_xtb(ald_smiles, amine_smiles, method="gfn2", on_stage=None,
@@ -453,9 +463,39 @@ def sandbox(tmp_path, monkeypatch):
             on_stage("几何优化中（ωB97X-D3BJ/def2-SVP）…")
         return dict(FAKE_PSI4_RESULT)
 
+    def _fake_psi4_pair(smiles_a, smiles_b, method="wb97xd3bj_svp",
+                        on_stage=None, jobs_root=None, **kwargs):
+        calls["psi4"].append((smiles_a, smiles_b, method, "pair"))
+        if on_stage:
+            on_stage("几何优化中（ωB97X-D3BJ/def2-SVP）…")
+        r = dict(FAKE_PSI4_RESULT)
+        r.update(mode="pair", smiles_a=engine.canonicalize_smiles(smiles_a),
+                 smiles_b=engine.canonicalize_smiles(smiles_b),
+                 dimer_smiles=None, x_type=None,
+                 x_smiles=engine.canonicalize_smiles(smiles_b),
+                 x_description=engine.PAIR_X_DESCRIPTION,
+                 x_cache_part=f"pair:{engine.canonicalize_smiles(smiles_b)}")
+        return r
+
     monkeypatch.setattr(engine, "compute_binding", _fake_xtb)
     monkeypatch.setattr(pb, "compute_binding_psi4", _fake_psi4)
-    return calls
+    monkeypatch.setattr(pb, "compute_pair_binding_psi4", _fake_psi4_pair)
+
+    # 记录本用例建的任务，teardown 等它们到终态（见 _wait_jobs_terminal 说明）
+    created: list[str] = []
+    _real_create_job = dft_jobs.create_job
+
+    def _tracking_create_job(*args, **kwargs):
+        job = _real_create_job(*args, **kwargs)
+        if isinstance(job, dict) and job.get("job_id"):
+            created.append(job["job_id"])
+        return job
+
+    monkeypatch.setattr(dft_jobs, "create_job", _tracking_create_job)
+    calls["jobs"] = created  # 供回归测试断言「夹具确实记录并在 teardown 等终态」
+
+    yield calls
+    _wait_jobs_terminal(created)
 
 
 def _wait_done(client, job_id: str, timeout: float = 10.0) -> dict:
@@ -468,6 +508,28 @@ def _wait_done(client, job_id: str, timeout: float = 10.0) -> dict:
             return body
         time.sleep(0.05)
     raise AssertionError(f"任务 {job_id} 未在 {timeout}s 内完成")
+
+
+def _wait_jobs_terminal(job_ids, timeout: float = 15.0) -> None:
+    """等这些任务全部到终态（fixture 撤销用）。
+
+    v2.2.0.1（真实 psi4 泄漏事故）：任务在**后台 daemon 线程**里跑，用例结束
+    后 monkeypatch 会回滚假 `detect_psi4` / 假 `compute_binding_psi4`；若线程
+    这时才抵达后端调用，就会调用**真实** psi4 后端并启动真 DFT 计算
+    （`psi4-env\\python.exe run_psi4.py`），会话结束时线程被解释器收掉、
+    子进程成活孤儿。因此每个用例结束前必须确认自己建的任务都已到终态。
+    """
+    deadline = time.time() + timeout
+    pending = list(job_ids)
+    while pending and time.time() < deadline:
+        pending = [jid for jid in pending
+                   if (dft_jobs.get_job(jid) or {}).get("status")
+                   in ("pending", "running")]
+        if pending:
+            time.sleep(0.05)
+    if pending:
+        pytest.fail(f"用例结束时仍有任务在跑（{pending}）——测试不得把 psi4 任务"
+                    f"线程留给会话：后台线程会在 monkeypatch 回滚后调用真实后端")
 
 
 class TestBackendsEndpoint:
@@ -602,6 +664,9 @@ class TestPsi4PresetsAndSamplingApi:
             "ald_smiles": ALD, "amine_smiles": AMINE,
             "backend": "psi4", "method": "precision"})
         assert r3.json()["cached"] is False
+        # 必须等到终态才能结束用例：任务在后台线程跑，用例不等它 → 线程跨过
+        # monkeypatch 回滚后会调用真实 psi4 后端（v2.2.0.1 真实 psi4 泄漏事故）
+        assert _wait_done(client, r3.json()["job_id"])["status"] == "done"
 
     def test_preset_unknown_method_falls_back_default(self, client, sandbox):
         r = client.post("/api/dft/jobs", json={
@@ -609,6 +674,8 @@ class TestPsi4PresetsAndSamplingApi:
             "backend": "psi4", "method": "nonsense"})
         assert r.status_code == 202
         assert r.json()["method"] == "wb97xd3bj_svp"
+        # 同上：建了任务就必须等终态，否则任务线程会活过 monkeypatch 回滚
+        assert _wait_done(client, r.json()["job_id"])["status"] == "done"
 
     def test_n_samples_validation(self, client, sandbox):
         r = client.post("/api/dft/jobs", json={
@@ -641,6 +708,10 @@ class TestPsi4PresetsAndSamplingApi:
             "ald_smiles": ALD, "amine_smiles": AMINE,
             "backend": "psi4", "n_samples": 16})
         assert r2.json()["cached"] is False
+        # 必须等终态：这正是 2026-10-12 真实 psi4 泄漏事故的触发点
+        # （此前的用例只断言 cached=False 就结束，任务线程活过 monkeypatch 回滚，
+        #   随后以真实 detect_psi4 + jobs_root=None 起了真 DFT 计算）
+        assert _wait_done(client, r2.json()["job_id"])["status"] == "done"
 
 
 # ---------------------------------------------------------------- 真实 Psi4 冒烟（默认跳过）

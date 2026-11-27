@@ -24,8 +24,9 @@ import DftViewer3D from './DftViewer3D';
 
 interface Props {
   result: DftResult;
-  /** 当前任务 id（历史回显无任务时为 null，导出时自动借缓存命中任务） */
+  /** 当前任务 id，历史回显时也可直接下载已保存坐标。 */
   jobId?: string | null;
+  onUseCandidate?: (xyz: string) => void;
   /** 同组合另一后端的最近一次结果（精度档/快速档互相对比；无则 null） */
   compare?: {
     backend: DftBackend;
@@ -39,6 +40,15 @@ function fmt(v: number | null | undefined, digits = 2, unit = ''): string {
   return v == null ? '—' : `${v.toFixed(digits)}${unit}`;
 }
 
+const POSE_LABELS: Record<string, string> = {
+  template_double_hbond: '环形双氢键', template_hbond: '氢键',
+  template_pi_stack: 'π–π 错位堆叠', template_t_shape: 'T 型芳环接触',
+  template_halogen: '卤键', surface: '表面接触', mc: 'Monte Carlo 取向',
+  internal_conformer: '不同内部构象',
+};
+
+const GEOMETRY_LEVELS = { gfn2: 'GFN2-xTB', gfnff: 'GFN-FF', psi4: 'Psi4' };
+
 /** 下载复合物优化后几何（xyz）；有任务 id 时走 geometry 端点，否则本地 blob */
 function downloadXyz(result: DftResult, jobId?: string | null) {
   if (jobId) {
@@ -48,21 +58,39 @@ function downloadXyz(result: DftResult, jobId?: string | null) {
     a.click();
     return;
   }
-  const blob = new Blob([result.complex_xyz], { type: 'chemical/x-xyz' });
+  downloadLocalXyz(result.complex_xyz, `dft_complex_${result.method}.xyz`);
+}
+
+function downloadLocalXyz(xyz: string, filename: string) {
+  const blob = new Blob([xyz], { type: 'chemical/x-xyz' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `dft_complex_${result.method}.xyz`;
+  a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
 }
 
-export default function DftResultPanel({ result, jobId, compare }: Props) {
-  const bound = result.e_bind_kcal < 0;
+export default function DftResultPanel({ result, jobId, compare, onUseCandidate }: Props) {
+  const geometry = result.geometry;
+  const separated = geometry?.contact === 'separated';
+  const bound = result.e_bind_kcal < 0 && !separated;
   const isPair = result.mode === 'pair';
   const isPsi4 = result.backend === 'psi4';
   /** 导出进行中（按格式记，防重复点击） */
   const [exporting, setExporting] = useState<DftExportFormat | null>(null);
+  const [geometryView, setGeometryView] = useState('final');
+  const geometryStages = [
+    { id: 'initial', label: '初始几何', xyz: geometry?.initial_xyz },
+    { id: 'preoptimized', label: 'xTB 预优化', xyz: geometry?.preoptimized_xyz },
+    { id: 'final', label: '结果几何', xyz: result.complex_xyz },
+  ].filter((stage) => stage.xyz?.trim());
+  const relaxations = result.sampling?.relaxations ?? [];
+  const review = result.sampling?.psi4_review;
+  const candidate = relaxations.find((pose) => pose.id === geometryView && pose.xyz);
+  const activeGeometry = candidate
+    ? { id: candidate.id, label: `xTB 候选 ${relaxations.indexOf(candidate) + 1}`, xyz: candidate.xyz }
+    : geometryStages.find((stage) => stage.id === geometryView) ?? geometryStages.at(-1);
 
   /** 复制文本（二聚体 / 分子 SMILES） */
   const copyText = async (text: string, label: string) => {
@@ -82,7 +110,7 @@ export default function DftResultPanel({ result, jobId, compare }: Props) {
     }
     setExporting(format);
     try {
-      await exportDftInput(result, format, jobId);
+      await exportDftInput(result, format);
       toast.success(format === 'gaussian'
         ? '已导出 Gaussian 输入（.gjf），提交前请检查电荷与自旋多重度'
         : '已导出 ORCA 输入（.inp），提交前请检查电荷与自旋多重度');
@@ -157,9 +185,8 @@ export default function DftResultPanel({ result, jobId, compare }: Props) {
             </div>
           </div>
           <p className="mt-2 text-sm text-muted-foreground">
-            {isPair
-              ? 'E(结合) = E(A···B 复合物) − E(A) − E(B)，两分子任意选取、不经过缩合反应。'
-              : `E(结合) = E(二聚体·X 复合物) − E(二聚体) − E(X)，其中 X = ${result.x_description}。`}
+            {isPsi4 ? 'CP 相互作用能以复合物几何中的片段为参照。'
+              : '结合能为复合物能量减去两个独立弛豫后的片段能量。'}
             {isPsi4 && (
               <span className="block mt-1">
                 方法/基组：{result.psi4_detail?.method ?? 'wb97x-d3bj'} /{' '}
@@ -176,10 +203,10 @@ export default function DftResultPanel({ result, jobId, compare }: Props) {
             {compare && (
               <span className="block mt-1">
                 对比｜同组合{compare.backend === 'psi4' ? ' Psi4 精度档' : ' xTB 快速档'}（{compare.method_label}）：
-                {compare.e_bind_kj.toFixed(2)} kJ/mol（{compare.e_bind_kcal.toFixed(2)} kcal/mol）。
+                {compare.e_bind_kj.toFixed(2)} kJ/mol（{compare.e_bind_kcal.toFixed(2)} kcal/mol）。两档的能量参照不同。
               </span>
             )}
-            {bound
+            {separated ? '结果几何中两片段已分离。' : bound
               ? '负值：形成复合物在能量上有利，数值越负结合越强。'
               : '正值：该初猜取向下复合物能量高于组分之和，结合不利（或构象未找到有利取向）。'}
             耗时 {result.elapsed_sec.toFixed(1)} s。
@@ -311,9 +338,75 @@ export default function DftResultPanel({ result, jobId, compare }: Props) {
           </div>
 
           {/* 3D 结合构象（懒加载折叠区块，按片段区间双色渲染） */}
-          {result.complex_xyz?.trim() && (
+          {geometry && (
+            <div className="space-y-2 rounded-lg border p-3 text-sm">
+              <p>
+                {geometry.source === 'external' ? '选定初猜'
+                  : geometry.source === 'sampled' ? `自动初猜 · ${POSE_LABELS[result.sampling?.best_kind ?? ''] ?? '多取向筛选'}`
+                  : '自动初猜'}
+                {' · '}
+                {geometry.status === 'single_point'
+                  ? `Psi4 单点${geometry.level ? `（${GEOMETRY_LEVELS[geometry.level]} 几何）` : '（初猜几何）'}`
+                  : `${geometry.level ? GEOMETRY_LEVELS[geometry.level] : '几何'}弛豫已收敛`}
+              </p>
+              <p className={separated ? 'text-warning' : 'text-muted-foreground'}>
+                {separated ? '两片段已分离 · ' : ''}最近片段间距离 {fmt(geometry.min_contact_angstrom, 2, ' Å')}
+              </p>
+              {relaxations.length > 0 && (
+                <details>
+                  <summary className="cursor-pointer text-muted-foreground">
+                    候选弛豫（{relaxations.filter((pose) => pose.status === 'converged').length}/{relaxations.length} 收敛）
+                  </summary>
+                  {review && (
+                    <p className={review.complete ? 'mt-2 text-xs text-muted-foreground' : 'mt-2 text-xs text-warning'}>
+                      {review.complete ? '候选能量为 xTB 几何上的 Psi4 CP 单点。' : '部分 Psi4 候选评分失败，入选构型来自其余成功候选。'}
+                    </p>
+                  )}
+                  <ul className="mt-2 space-y-1 border-l pl-3 text-xs">
+                    {relaxations.map((pose, index) => {
+                      const score = review?.entries.find((entry) => entry.id === pose.id);
+                      const title = `候选 ${index + 1}`;
+                      const xyz = pose.xyz;
+                      return (
+                        <li key={pose.id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>
+                            {title} · {POSE_LABELS[pose.kind] ?? pose.kind} · {pose.error ?? (pose.contact === 'separated' ? '收敛，片段分离' : '收敛')}
+                            {pose.id === geometry.selected_pose ? ' · 已选用' : ''}
+                            {score?.e_cp_kj != null ? ` · CP ${fmt(score.e_cp_kj, 2, ' kJ/mol')}` : ''}
+                            {score?.error ? ` · Psi4 失败（${score.error}）` : ''}
+                          </span>
+                          {xyz && (
+                            <div className="flex gap-1">
+                              <Button variant="ghost" size="sm" aria-pressed={candidate?.id === pose.id}
+                                aria-label={`查看${title}`} onClick={() => setGeometryView(pose.id)}>查看</Button>
+                              <Button variant="ghost" size="sm" aria-label={`下载${title} XYZ`}
+                                onClick={() => downloadLocalXyz(xyz, `dft_candidate_${index + 1}.xyz`)}>下载 XYZ</Button>
+                              {onUseCandidate && (
+                                <Button variant="ghost" size="sm" aria-label={`将${title}设为初猜`}
+                                  onClick={() => onUseCandidate(xyz)}>设为初猜</Button>
+                              )}
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </details>
+              )}
+            </div>
+          )}
+          {geometryStages.length > 1 && (
+            <div className="flex flex-wrap gap-2" role="group" aria-label="结构查看阶段">
+              {geometryStages.map(({ id, label }) => (
+                <Button key={id} variant={activeGeometry?.id === id ? 'secondary' : 'ghost'} size="sm"
+                  aria-pressed={activeGeometry?.id === id} onClick={() => setGeometryView(id)}>{label}</Button>
+              ))}
+            </div>
+          )}
+          {activeGeometry?.xyz && (
             <DftViewer3D
-              xyz={result.complex_xyz}
+              xyz={activeGeometry.xyz}
+              title={`查看 3D · ${activeGeometry.label}`}
               fragmentRanges={result.fragment_ranges}
               labelA={isPair ? '分子 A' : '二聚体'}
               labelB={isPair ? '分子 B' : 'X'}
@@ -323,7 +416,7 @@ export default function DftResultPanel({ result, jobId, compare }: Props) {
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" size="sm" onClick={() => downloadXyz(result, jobId)}>
               <FileDown className="mr-1 h-4 w-4" />
-              下载复合物优化后 3D 几何（.xyz）
+              下载结果几何（.xyz）
             </Button>
             {/* 导出量化软件输入文件（Gaussian / ORCA，后端生成） */}
             <DropdownMenu>

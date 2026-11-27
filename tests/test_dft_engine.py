@@ -62,7 +62,7 @@ def fake_xtb_by_dir(monkeypatch, tmp_path):
     def _fake(xyz_block, args, cwd, timeout):
         calls.append((args, cwd, timeout))
         stdout = {"dimer": OUT_D, "x": OUT_X, "complex": OUT_C}[cwd.name]
-        opt = FAKE_XYZ if cwd.name == "complex" else None
+        opt = xyz_block if cwd.name == "complex" else None
         return stdout, opt
 
     monkeypatch.setattr(engine, "_run_xtb", _fake)
@@ -182,7 +182,8 @@ class TestComputeBinding:
         assert r["energies_hartree"]["complex"] == pytest.approx(-31.7)
         assert r["gap_ev"]["complex"] == pytest.approx(4.2)
         assert r["dipole_debye"]["x"] == pytest.approx(0.115)  # 复用二聚体
-        assert r["complex_xyz"] == FAKE_XYZ
+        assert r["complex_xyz"] == r["geometry"]["initial_xyz"]
+        assert r["geometry"]["status"] == "converged"
         assert r["smiles_a"] == engine.canonicalize_smiles(ALD)
         assert r["smiles_b"] == engine.canonicalize_smiles(AMINE)
         assert all(args == ["--gfn", "2"] for args, _, _ in fake_xtb_by_dir)

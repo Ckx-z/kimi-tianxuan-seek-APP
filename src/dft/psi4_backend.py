@@ -26,13 +26,17 @@ import atexit
 import hashlib
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+from . import geometry
 
 try:
     from src import runtime_config
@@ -136,6 +140,45 @@ def psi4_timeout(n_atoms: int | None = None) -> int:
 
 # ---------------------------------------------------------------- 环境检测
 
+_PSI4_LAUNCH_LOCK = threading.Lock()
+
+
+def _psi4_environment(py: str) -> dict:
+    """Construct the external conda environment without frozen PATH entries."""
+    env = os.environ.copy()
+    directory = Path(py).parent
+    paths = [str(directory), str(directory / "Library" / "bin"), str(directory / "Scripts")]
+    inherited = env.get("PATH", "").split(os.pathsep)
+    bundled = getattr(sys, "_MEIPASS", None)
+    if bundled:
+        root = Path(bundled)
+        inherited = [part for part in inherited if not Path(part.strip('"')).is_relative_to(root)]
+    env["PATH"] = os.pathsep.join(paths + inherited)
+    return env
+
+
+@contextmanager
+def _external_psi4_dll_search():
+    """Give an external Psi4 child Windows' DLL order, then restore our loader."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        yield
+        return
+
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    with _PSI4_LAUNCH_LOCK:
+        previous = ctypes.create_unicode_buffer(32768)
+        size = kernel.GetDllDirectoryW(len(previous), previous)
+        if size >= len(previous) or not kernel.SetDllDirectoryW(None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            if not kernel.SetDllDirectoryW(previous.value or None):
+                logger.error("无法恢复冻结后端的 DLL 搜索目录")
+
+
 def detect_psi4(timeout: int = 90) -> dict:
     """检测 psi4-env 可用性。
 
@@ -173,24 +216,16 @@ def detect_psi4(timeout: int = 90) -> dict:
 # ---------------------------------------------------------------- 输入生成
 
 def _xyz_atoms(xyz_block: str) -> list[tuple[str, float, float, float]]:
-    """xyz 文本 → [(元素, x, y, z), ...]（跳过首两行表头）。"""
-    lines = [ln for ln in xyz_block.strip().splitlines() if ln.strip()]
-    atoms = []
-    for ln in lines[2:]:
-        parts = ln.split()
-        if len(parts) < 4:
-            continue
-        try:
-            atoms.append((parts[0], float(parts[1]), float(parts[2]),
-                          float(parts[3])))
-        except ValueError:
-            continue
-    return atoms
+    try:
+        symbols, positions = geometry.read_xyz(xyz_block)
+    except ValueError as exc:
+        raise DftError(f"复合物几何无效，无法生成 Psi4 输入：{exc}") from exc
+    return [(symbol, *map(float, coordinate)) for symbol, coordinate in zip(symbols, positions)]
 
 
 def generate_psi4_script(complex_xyz: str, n_frag_a: int,
                          method_key: str = DEFAULT_PSI4_METHOD,
-                         *, optimize: bool = True, same_fragments: bool = False,
+                         *, optimize: bool = True,
                          threads: int = 24, memory_mb: int = 12000,
                          e_convergence: float | None = None,
                          with_props: bool = True) -> str:
@@ -215,8 +250,6 @@ def generate_psi4_script(complex_xyz: str, n_frag_a: int,
         raise DftError(f"未知的 Psi4 方法档位：{method_key}"
                        f"（可选 {' / '.join(PSI4_METHODS)}）")
     atoms = _xyz_atoms(complex_xyz)
-    if not atoms:
-        raise DftError("复合物几何为空，无法生成 Psi4 输入")
     if not 0 < n_frag_a < len(atoms):
         raise DftError(
             f"片段边界非法：片段 A 原子数 {n_frag_a}，复合物共 {len(atoms)} 个原子")
@@ -224,9 +257,7 @@ def generate_psi4_script(complex_xyz: str, n_frag_a: int,
     e_conv = e_convergence if e_convergence is not None \
         else spec.get("e_convergence", 1e-6)
     atoms_json = json.dumps(atoms)
-    props_block = (_PROPS_BLOCK.format(
-        same_fragments="True" if same_fragments else "False")
-        if with_props else _SKIP_PROPS_BLOCK)
+    props_block = _PROPS_BLOCK if with_props else _SKIP_PROPS_BLOCK
     return _SCRIPT_TEMPLATE.format(
         atoms_json=atoms_json,
         n_frag_a=n_frag_a,
@@ -289,6 +320,8 @@ def mol_string(atoms_a, atoms_b=None):
         lines += ["{{}} {{:.10f}} {{:.10f}} {{:.10f}}".format(*a) for a in atoms_b]
     lines.append("units angstrom")
     lines.append("symmetry c1")  # 固定 C1：保持原子输入顺序，fragment 区间不失效
+    lines.append("no_com")
+    lines.append("no_reorient")
     return "\\n".join(lines)
 
 
@@ -318,9 +351,10 @@ def main():
         psi4.__version__, mol.natom()))
 
     if {optimize_flag}:
-        progress("几何优化中（{label}，初猜来自 xTB 预优化）…")
+        progress("Psi4 几何优化中（{label}）…")
         psi4.optimize(method, molecule=mol)
         progress("几何优化完成")
+    result["geometry_optimized"] = {optimize_flag}
     mol.save_xyz_file("complex_opt.xyz", True)
 
     progress("结合能计算中（counterpoise BSSE 校正）…")
@@ -347,13 +381,12 @@ except Exception:
 
 # with_props=True：片段单点能 + 复合物性质（gap/偶极/fchk）——额外 3 次 SCF
 _PROPS_BLOCK = '''    progress("片段单点能计算中（能量分解用）…")
-    mol_a = psi4.geometry(mol_string(atoms_a))
+    coords = mol.geometry().np * psi4.constants.bohr2angstroms
+    frozen_atoms = [(atom[0], *map(float, point)) for atom, point in zip(atoms, coords)]
+    mol_a = psi4.geometry(mol_string(frozen_atoms[:n_a]))
+    mol_b = psi4.geometry(mol_string(frozen_atoms[n_a:]))
     e_a = psi4.energy(method, molecule=mol_a)
-    if {same_fragments}:
-        e_b = e_a
-    else:
-        mol_b = psi4.geometry(mol_string(atoms_b))
-        e_b = psi4.energy(method, molecule=mol_b)
+    e_b = psi4.energy(method, molecule=mol_b)
     result["e_monomer_a_hartree"] = float(e_a)
     result["e_monomer_b_hartree"] = float(e_b)
 
@@ -486,6 +519,37 @@ def _reap_leftover_children() -> None:
 atexit.register(_reap_leftover_children)
 
 
+def _prepare_psi4_scratch(cwd: Path) -> str:
+    """Choose a writable path that both Python and native Psi4 can open."""
+    scratch = runtime_config.psi4_scratch_dir()
+    try:
+        scratch.mkdir(parents=True, exist_ok=True)
+        path = str(scratch.resolve())
+        if sys.platform == "win32" and not path.isascii():
+            import ctypes
+
+            short = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetShortPathNameW(path, short, len(short))
+            if not (0 < length < len(short) and short.value.isascii()):
+                raise OSError("Psi4 环境需要英文临时路径")
+            path = short.value
+        with tempfile.TemporaryFile(dir=scratch):
+            pass
+        return path
+    except OSError as exc:
+        # With a relative ASCII path, native Psi4 can use the job's working
+        # directory even when the absolute path contains Chinese characters.
+        logger.warning("Psi4 临时目录不可用，将使用本次任务目录: %s", exc)
+        local = cwd / "scratch"
+        try:
+            local.mkdir(exist_ok=True)
+            with tempfile.TemporaryFile(dir=local):
+                pass
+        except OSError as local_error:
+            raise DftError(f"Psi4 临时目录无法写入：{local_error}") from local_error
+        return local.name
+
+
 def _run_psi4_script(script_text: str, cwd: Path, timeout: int,
                      on_stage=None,
                      cancel_event: threading.Event | None = None) -> dict:
@@ -508,29 +572,13 @@ def _run_psi4_script(script_text: str, cwd: Path, timeout: int,
     script_path = cwd / "run_psi4.py"
     script_path.write_text(script_text, encoding="utf-8")
 
-    env = os.environ.copy()
+    env = _psi4_environment(py)
     env.setdefault("OMP_NUM_THREADS", "4")
-    # PSI_SCRATCH 产品化：Psi4 运行时产生 GB 级临时文件，目录经
-    # runtime_config 配置链解析（COF_PSI4_SCRATCH > runtime.local.json
-    # psi4_scratch > E:\psi4_scratch 探测 > user_data_root()/psi4_scratch）
-    try:
-        scratch = runtime_config.psi4_scratch_dir()
-        scratch.mkdir(parents=True, exist_ok=True)
-        env["PSI_SCRATCH"] = str(scratch)
-    except Exception as exc:  # 目录不可写等异常不阻断计算（psi4 用默认临时目录）
-        logger.warning("PSI_SCRATCH 目录准备失败，退回系统默认临时目录: %s", exc)
+    env["PSI_SCRATCH"] = _prepare_psi4_scratch(cwd)
     env["PYTHONIOENCODING"] = "utf-8"  # 子进程 stdout/stderr 统一 UTF-8（进度行为中文）
     # UTF-8 模式：psi4 schema_wrapper 等用 locale 默认编码读输出文件，
     # 中文 Windows（cp936）下会对 psi4 输出中的非 ASCII 字符炸 UnicodeDecodeError
     env["PYTHONUTF8"] = "1"
-    # psi4-env 的 Library/bin 入 PATH：s-dftd3.exe（simple-dftd3 包，D3BJ 色散
-    # 校正必需）装在这里，qcengine 按 PATH 探测外部程序
-    psi4_env_dir = str(Path(py).parent)
-    extra_paths = [psi4_env_dir,
-                   str(Path(psi4_env_dir) / "Library" / "bin"),
-                   str(Path(psi4_env_dir) / "Scripts")]
-    env["PATH"] = os.pathsep.join(extra_paths + [env.get("PATH", "")])
-
     def stage(msg: str) -> None:
         if on_stage is not None:
             try:
@@ -542,10 +590,11 @@ def _run_psi4_script(script_text: str, cwd: Path, timeout: int,
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) \
         if sys.platform == "win32" else 0
     try:
-        proc = subprocess.Popen(
-            [py, "run_psi4.py"], cwd=str(cwd), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            encoding="utf-8", errors="replace", creationflags=creationflags)
+        with _external_psi4_dll_search():
+            proc = subprocess.Popen(
+                [py, "run_psi4.py"], cwd=str(cwd), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace", creationflags=creationflags)
     except FileNotFoundError:
         raise Psi4NotInstalledError(INSTALL_HINT)
     except OSError as exc:
@@ -617,9 +666,12 @@ def _run_psi4_script(script_text: str, cwd: Path, timeout: int,
 
     if proc.returncode != 0 or "error" in data:
         detail = (data.get("error") or stderr_tail or "未知错误").strip()
-        # traceback 最后一行通常最能说明问题
-        last = detail.splitlines()[-1] if detail else "未知错误"
-        raise DftError(f"Psi4 计算失败：{last[:300]}"
+        lines = detail.splitlines()
+        reason = next((line for line in lines if "Fatal Error:" in line), lines[-1] if lines else "未知错误")
+        scratch_path = env.get("PSI_SCRATCH", "")
+        if sys.platform == "win32" and not scratch_path.isascii() and "Failed to open file" in reason:
+            reason = "Windows 上的 Psi4 无法打开当前临时路径，请用 COF_PSI4_SCRATCH 指向可写的英文目录"
+        raise DftError(f"Psi4 计算失败：{reason[:300]}"
                        f"（运行目录保留供诊断：{cwd}）")
     if not data:
         raise DftError("Psi4 子进程未产出结果文件（result.json 缺失或损坏），"
@@ -635,11 +687,17 @@ def parse_psi4_result(data: dict) -> dict:
     e_cp = data.get("e_bind_cp_hartree")
     if e_cp is None:
         raise DftError("Psi4 结果中缺少 counterpoise 结合能，计算不完整")
+    try:
+        e_cp = float(e_cp)
+    except (TypeError, ValueError) as exc:
+        raise DftError("Psi4 返回了无效的 CP 相互作用能") from exc
+    if not math.isfinite(e_cp):
+        raise DftError("Psi4 返回了无效的 CP 相互作用能")
     e_raw = data.get("e_bind_raw_hartree")
     return {
-        "e_bind_hartree": float(e_cp),
-        "e_bind_kcal": float(e_cp) * HARTREE_TO_KCAL,
-        "e_bind_kj": float(e_cp) * HARTREE_TO_KJ,
+        "e_bind_hartree": e_cp,
+        "e_bind_kcal": e_cp * HARTREE_TO_KCAL,
+        "e_bind_kj": e_cp * HARTREE_TO_KJ,
         "e_bind_raw_hartree": None if e_raw is None else float(e_raw),
         "e_bind_raw_kcal": None if e_raw is None else float(e_raw) * HARTREE_TO_KCAL,
         "energies_hartree": {
@@ -658,25 +716,137 @@ def parse_psi4_result(data: dict) -> dict:
 
 def _xtb_guess(xyz_c: str, work_dir: Path, on_stage,
                cancel_event: threading.Event | None = None) -> str:
-    """xTB 预优化复合物初猜；xtb 不可用或失败时退化为原 UFF 初猜。
-
-    取消（JobCancelledError）必须向上传播，不落入 UFF 退化分支。
-    """
+    """Relax one supplied geometry, retaining the input only when xTB is absent."""
     if engine.xtb_binary() is None:
         on_stage("未找到 xTB，跳过预优化（以力场初猜直接提交 Psi4）…")
         return xyz_c
+    on_stage("正在用 xTB 预优化复合物初猜（Psi4 初始几何）…")
+    _, opt_xyz = engine._run_xtb(
+        xyz_c, engine.METHODS["gfn2"]["args"], work_dir,
+        engine.method_timeout("gfn2"), **_cancel_kwargs(cancel_event))
+    if opt_xyz is None:
+        raise DftError("xTB 未返回有效的预优化几何")
+    return opt_xyz
+
+
+def _prepare_guess(smiles_a: str, smiles_b: str, job_dir: Path, n_a: int,
+                   complex_xyz: str | None, n_samples: int | None, on_stage,
+                   cancel_event: threading.Event | None) -> tuple[str, dict, dict | None]:
+    if (complex_xyz is None and engine.xtb_binary() is not None
+            and engine._use_mc_screening("gfn2", n_samples)):
+        _, guess, provenance, sampling = engine.relax_complex(
+            smiles_a, smiles_b, "gfn2", job_dir, n_a=n_a, n_samples=n_samples,
+            complex_xyz=None, on_stage=on_stage, cancel_event=cancel_event)
+        return guess, provenance, sampling
+    initial = complex_xyz if complex_xyz is not None else engine.embed_complex_xyz(smiles_a, smiles_b)
+    level = "gfn2" if engine.xtb_binary() is not None else None
+    guess = _xtb_guess(initial, job_dir / "xtb_guess", on_stage, **_cancel_kwargs(cancel_event))
     try:
-        on_stage("正在用 xTB 预优化复合物初猜（Psi4 初始几何）…")
-        _, opt_xyz = engine._run_xtb(
-            xyz_c, engine.METHODS["gfn2"]["args"], work_dir,
-            engine.method_timeout("gfn2"), cancel_event=cancel_event)
-        return opt_xyz or xyz_c
-    except JobCancelledError:
-        raise
-    except DftError as exc:
-        logger.warning("xTB 预优化失败，退化为 UFF 初猜: %s", exc)
-        on_stage("xTB 预优化未成功，以力场初猜直接提交 Psi4…")
-        return xyz_c
+        quality = geometry.inspect_complex(initial, guess, n_a)
+    except ValueError as exc:
+        raise DftError(f"Psi4 初始几何无效：{exc}") from exc
+    return guess, {"source": "external" if complex_xyz is not None else "single_guess",
+                   "initial_xyz": initial, "level": level, **quality}, None
+
+
+def _result_geometry(guess: str, provenance: dict, n_a: int, data: dict,
+                     run_dir: Path, optimize: bool) -> tuple[str, dict]:
+    final = _read_xyz_with_atoms(run_dir / "complex_opt.xyz")
+    if optimize and (not final or data.get("geometry_optimized") is not True):
+        raise DftError("Psi4 未返回已收敛的优化后几何")
+    final = final or guess  # For single-point calculations the input coordinates are the result.
+    try:
+        quality = geometry.inspect_complex(provenance["initial_xyz"], final, n_a)
+    except ValueError as exc:
+        raise DftError(f"Psi4 结果几何无效：{exc}") from exc
+    result = {**provenance, **quality, "status": "converged" if optimize else "single_point"}
+    if optimize:
+        result.update(level="psi4", preoptimized_xyz=guess)
+    return final, result
+
+
+def _calculate_geometry(guess, provenance, n_a, n_atoms, method, run_dir, *,
+                        optimize, with_props, threads, stage, cancel_event):
+    stage("正在生成 Psi4 输入脚本…")
+    script = generate_psi4_script(guess, n_a, method, optimize=optimize,
+                                  threads=threads, with_props=with_props)
+    data = _run_psi4_script(script, run_dir, psi4_timeout(n_atoms),
+                            on_stage=stage, **_cancel_kwargs(cancel_event))
+    stage("正在解析计算结果…")
+    parsed = parse_psi4_result(data)
+    xyz, detail = _result_geometry(guess, provenance, n_a, data, run_dir, optimize)
+    return parsed, xyz, detail, run_dir
+
+
+def _rescore_candidates(sampling, n_a, n_atoms, method, job_dir, limit, threads,
+                        stage, cancel_event):
+    """Compare distinct xTB minima on the same frozen-geometry CP energy scale."""
+    import numpy as np
+
+    poses = [pose for pose in sampling["relaxations"]
+             if pose["status"] == "converged" and pose.get("xyz")]
+    poses.sort(key=lambda pose: (pose["contact"] == "separated", pose["e_hartree"]))
+    distinct, distances = [], []
+    for pose in poses:
+        fingerprint = np.sort(geometry.contact_distances(pose["xyz"], n_a), axis=None)
+        if any(np.sqrt(np.mean((fingerprint - other) ** 2)) < 0.20 for other in distances):
+            continue
+        distinct.append(pose)
+        distances.append(fingerprint)
+        if len(distinct) == limit:
+            break
+    if len(distinct) < 2:
+        return None
+
+    entries, successful = [], []
+    for index, pose in enumerate(distinct, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise engine.JobCancelledError("任务已取消")
+        label = f"Psi4 候选单点复评（{index}/{len(distinct)}）"
+        entry = {"id": pose["id"]}
+        entries.append(entry)
+        provenance = {"source": "sampled", "level": "gfn2", "initial_xyz": pose["initial_xyz"],
+                      "selected_pose": pose["id"]}
+        try:
+            evaluation = _calculate_geometry(
+                pose["xyz"], provenance, n_a, n_atoms, method, job_dir / "psi4_screen" / pose["id"],
+                optimize=False, with_props=False, threads=threads,
+                stage=lambda hint: stage(f"{label} · {hint}"), cancel_event=cancel_event)
+        except engine.JobCancelledError:
+            raise
+        except DftError as exc:
+            entry.update(status="failed", error=str(exc)[:240])
+            continue
+        parsed, _, detail, _ = evaluation
+        entry.update(status="scored", e_cp_kj=parsed["e_bind_kj"], contact=detail["contact"])
+        successful.append((entry, pose, evaluation))
+    if not successful:
+        raise DftError(f"Psi4 候选复评全部失败：{entries[0]['error']}")
+
+    entry, pose, evaluation = min(
+        successful, key=lambda row: (row[0]["contact"] == "separated", row[0]["e_cp_kj"]))
+    sampling["psi4_review"] = {"method": method, "entries": entries, "selected_pose": entry["id"], "limit": limit,
+                               "complete": len(successful) == len(entries)}
+    sampling["best_kind"] = pose["kind"]
+    return pose, evaluation
+
+
+def _calculate_complex(guess, provenance, sampling, n_a, n_atoms, method, job_dir, *,
+                       optimize, with_props, threads, candidates, stage, cancel_event):
+    threads = threads or runtime_config.psi4_threads()
+    if candidates > 1 and sampling:
+        review = _rescore_candidates(sampling, n_a, n_atoms, method, job_dir,
+                                     candidates, threads, stage, cancel_event)
+        if review:
+            pose, evaluation = review
+            if not optimize and not with_props:
+                return evaluation
+            guess = pose["xyz"]
+            provenance = evaluation[2]
+    return _calculate_geometry(
+        guess, provenance, n_a, n_atoms, method, job_dir / "psi4",
+        optimize=optimize, with_props=with_props, threads=threads, stage=stage,
+        cancel_event=cancel_event)
 
 
 def _finalize(common: dict, parsed: dict, opt_xyz: str, fchk_src: Path | None,
@@ -735,7 +905,8 @@ def compute_binding_psi4(ald_smiles: str, amine_smiles: str,
                          n_samples: int | None = None,
                          threads: int | None = None,
                          with_props: bool = True,
-                         cancel_event: threading.Event | None = None) -> dict:
+                         cancel_event: threading.Event | None = None, *,
+                         psi4_candidates: int = 1) -> dict:
     """「缩合二聚体 D 与第三物质 X」结合能的 Psi4 精度档实现。
 
     参数与返回值口径对齐 engine.compute_binding，多带 backend="psi4" 与
@@ -788,6 +959,8 @@ def compute_binding_psi4(ald_smiles: str, amine_smiles: str,
         ald2_smiles=ald2_smiles, amine2_smiles=amine2_smiles,
         custom_smiles=custom_smiles)
 
+    n_a, n_b = engine.fragment_atom_counts(dimer_smiles, x_smiles, complex_xyz)
+    n_atoms = n_a + n_b
     if jobs_root is None:
         jobs_root = runtime_config.user_data_root() / "dft_jobs"
     tag = hashlib.sha1(
@@ -800,44 +973,14 @@ def compute_binding_psi4(ald_smiles: str, amine_smiles: str,
 
     try:
         stage("正在构造 D·X 复合物初猜…")
-        xyz_d = engine.embed_monomer_xyz(dimer_smiles)
-        sampling = None
-        if complex_xyz is not None:
-            xyz_c = complex_xyz
-        elif engine.xtb_binary() is not None and n_samples != 1:
-            # MC 取向采样 + xTB 分级筛选（对标文献 Monte Carlo 吸附构象采样）
-            info = engine.screen_complex_xtb(dimer_smiles, x_smiles,
-                                             job_dir / "screen",
-                                             n_samples=n_samples,
-                                             on_stage=stage,
-                                             **_cancel_kwargs(cancel_event))
-            xyz_c = info["best_xyz"]
-            sampling = {"n_samples": info["n_samples"],
-                        "best_kind": info["best_kind"],
-                        "screen_level": info["screen_level"]}
-        else:
-            xyz_c = engine.embed_complex_xyz(dimer_smiles, x_smiles)
-        n_a = engine._xyz_atom_count(xyz_d)
-        n_atoms = engine._xyz_atom_count(xyz_c)
         if n_atoms > engine.LARGE_SYSTEM_ATOMS:
-            stage(f"体系较大（复合物 {n_atoms} 个原子），Psi4 真 DFT 预计耗时"
-                  "较长，请耐心等待…")
-
-        guess = _xtb_guess(xyz_c, job_dir / "xtb_guess", stage,
-                           **_cancel_kwargs(cancel_event))
-
-        stage("正在生成 Psi4 输入脚本…")
-        script = generate_psi4_script(guess, n_a, method, optimize=optimize,
-                                      same_fragments=(x_smiles == dimer_smiles),
-                                      threads=(threads or runtime_config.psi4_threads()),
-                                      with_props=with_props)
-        run_dir = job_dir / "psi4"
-        data = _run_psi4_script(script, run_dir, psi4_timeout(n_atoms),
-                                on_stage=stage, **_cancel_kwargs(cancel_event))
-
-        stage("正在解析计算结果…")
-        parsed = parse_psi4_result(data)
-        opt_xyz = _read_xyz_with_atoms(run_dir / "complex_opt.xyz") or guess
+            stage(f"体系较大（复合物 {n_atoms} 个原子），Psi4 真 DFT 预计耗时较长…")
+        guess, provenance, sampling = _prepare_guess(
+            dimer_smiles, x_smiles, job_dir, n_a, complex_xyz, n_samples, stage, cancel_event)
+        parsed, opt_xyz, geo, run_dir = _calculate_complex(
+            guess, provenance, sampling, n_a, n_atoms, method, job_dir,
+            optimize=optimize, with_props=with_props, threads=threads, candidates=psi4_candidates,
+            stage=stage, cancel_event=cancel_event)
 
         common = {
             "mode": "dimer",
@@ -861,6 +1004,8 @@ def compute_binding_psi4(ald_smiles: str, amine_smiles: str,
             "atom_budget": {"dimer": n_a, "x": n_atoms - n_a, "complex": n_atoms},
             "fragment_ranges": {"a": [0, n_a], "b": [n_a, n_atoms]},
             "sampling": sampling,
+            "geometry": geo,
+            "energy_definition": "counterpoise_interaction",
         }
         _job_success = True
         return _finalize(
@@ -884,7 +1029,8 @@ def compute_pair_binding_psi4(smiles_a: str, smiles_b: str,
                               n_samples: int | None = None,
                               threads: int | None = None,
                               with_props: bool = True,
-                              cancel_event: threading.Event | None = None
+                              cancel_event: threading.Event | None = None, *,
+                              psi4_candidates: int = 1
                               ) -> dict:
     """任意双分子 A···B 结合能的 Psi4 精度档实现（对齐 engine.compute_pair_binding）。
 
@@ -923,6 +1069,8 @@ def compute_pair_binding_psi4(smiles_a: str, smiles_b: str,
             except Exception:
                 pass
 
+    n_a, n_b = engine.fragment_atom_counts(canon_a, canon_b, complex_xyz)
+    n_atoms = n_a + n_b
     if jobs_root is None:
         jobs_root = runtime_config.user_data_root() / "dft_jobs"
     tag = hashlib.sha1(
@@ -935,43 +1083,14 @@ def compute_pair_binding_psi4(smiles_a: str, smiles_b: str,
 
     try:
         stage("正在构造 A···B 复合物初猜…")
-        xyz_a = engine.embed_monomer_xyz(canon_a)
-        sampling = None
-        if complex_xyz is not None:
-            xyz_c = complex_xyz
-        elif engine.xtb_binary() is not None and n_samples != 1:
-            info = engine.screen_complex_xtb(canon_a, canon_b,
-                                             job_dir / "screen",
-                                             n_samples=n_samples,
-                                             on_stage=stage,
-                                             **_cancel_kwargs(cancel_event))
-            xyz_c = info["best_xyz"]
-            sampling = {"n_samples": info["n_samples"],
-                        "best_kind": info["best_kind"],
-                        "screen_level": info["screen_level"]}
-        else:
-            xyz_c = engine.embed_complex_xyz(canon_a, canon_b)
-        n_a = engine._xyz_atom_count(xyz_a)
-        n_atoms = engine._xyz_atom_count(xyz_c)
         if n_atoms > engine.LARGE_SYSTEM_ATOMS:
-            stage(f"体系较大（复合物 {n_atoms} 个原子），Psi4 真 DFT 预计耗时"
-                  "较长，请耐心等待…")
-
-        guess = _xtb_guess(xyz_c, job_dir / "xtb_guess", stage,
-                           **_cancel_kwargs(cancel_event))
-
-        stage("正在生成 Psi4 输入脚本…")
-        script = generate_psi4_script(guess, n_a, method, optimize=optimize,
-                                      same_fragments=(canon_b == canon_a),
-                                      threads=(threads or runtime_config.psi4_threads()),
-                                      with_props=with_props)
-        run_dir = job_dir / "psi4"
-        data = _run_psi4_script(script, run_dir, psi4_timeout(n_atoms),
-                                on_stage=stage, **_cancel_kwargs(cancel_event))
-
-        stage("正在解析计算结果…")
-        parsed = parse_psi4_result(data)
-        opt_xyz = _read_xyz_with_atoms(run_dir / "complex_opt.xyz") or guess
+            stage(f"体系较大（复合物 {n_atoms} 个原子），Psi4 真 DFT 预计耗时较长…")
+        guess, provenance, sampling = _prepare_guess(
+            canon_a, canon_b, job_dir, n_a, complex_xyz, n_samples, stage, cancel_event)
+        parsed, opt_xyz, geo, run_dir = _calculate_complex(
+            guess, provenance, sampling, n_a, n_atoms, method, job_dir,
+            optimize=optimize, with_props=with_props, threads=threads, candidates=psi4_candidates,
+            stage=stage, cancel_event=cancel_event)
 
         common = {
             "mode": "pair",
@@ -991,6 +1110,8 @@ def compute_pair_binding_psi4(smiles_a: str, smiles_b: str,
             "atom_budget": {"dimer": n_a, "x": n_atoms - n_a, "complex": n_atoms},
             "fragment_ranges": {"a": [0, n_a], "b": [n_a, n_atoms]},
             "sampling": sampling,
+            "geometry": geo,
+            "energy_definition": "counterpoise_interaction",
         }
         _job_success = True
         return _finalize(

@@ -35,7 +35,9 @@ import time
 from pathlib import Path
 
 from rdkit import Chem
-from rdkit.Chem import AllChem
+from rdkit.Chem import AllChem, Lipinski
+
+from . import geometry
 
 try:
     from src import runtime_config
@@ -227,7 +229,7 @@ def _embed_mol(mol: Chem.Mol, n_confs: int = 1, seed: int = 42) -> Chem.Mol | No
     except Exception:
         cids = []
     if not cids:
-        params.randomSeed = -1
+        params.useRandomCoords = True
         try:
             cids = AllChem.EmbedMultipleConfs(mol_h, numConfs=n_confs, params=params)
         except Exception:
@@ -237,21 +239,26 @@ def _embed_mol(mol: Chem.Mol, n_confs: int = 1, seed: int = 42) -> Chem.Mol | No
     return mol_h
 
 
-def _forcefield_energy(mol: Chem.Mol, conf_id: int, optimize: bool = True
+def _forcefield_energy(mol: Chem.Mol, conf_id: int, optimize: bool = True,
+                       *, interfragment: bool = False,
                        ) -> float | None:
     """UFF 预优化并返回力场能量；UFF 不支持时回退 MMFF。均不可用返回 None。"""
     try:
         if optimize:
-            AllChem.UFFOptimizeMolecule(mol, confId=conf_id, maxIters=500)
-        ff = AllChem.UFFGetMoleculeForceField(mol, confId=conf_id)
+            AllChem.UFFOptimizeMolecule(mol, confId=conf_id, maxIters=500,
+                                       ignoreInterfragInteractions=not interfragment)
+        ff = AllChem.UFFGetMoleculeForceField(mol, confId=conf_id,
+                                             ignoreInterfragInteractions=not interfragment)
         return float(ff.CalcEnergy())
     except Exception:
         pass
     try:
         if optimize:
-            AllChem.MMFFOptimizeMolecule(mol, confId=conf_id, maxIters=500)
+            AllChem.MMFFOptimizeMolecule(mol, confId=conf_id, maxIters=500,
+                                        ignoreInterfragInteractions=not interfragment)
         props = AllChem.MMFFGetMoleculeProperties(mol)
-        ff = AllChem.MMFFGetMoleculeForceField(mol, props, confId=conf_id)
+        ff = AllChem.MMFFGetMoleculeForceField(mol, props, confId=conf_id,
+                                              ignoreInterfragInteractions=not interfragment)
         return float(ff.CalcEnergy())
     except Exception:
         return None
@@ -346,9 +353,9 @@ def embed_complex_xyz(smiles_a: str, smiles_b: str,
         raise DftError("SMILES 无法解析或 3D 化失败，无法构造复合物初猜")
 
     best_xyz, best_e = None, None
-    for pos_b in _orientations(mol_a, mol_b, n_orientations, seed):
+    for pos_b in _surface_poses(mol_a, mol_b, n_orientations, seed):
         combined = _combined_with_b(mol_a, mol_b, pos_b)
-        e = _forcefield_energy(combined, 0)  # UFF 预优化（含非键拉近）
+        e = _forcefield_energy(combined, 0, interfragment=True)
         if best_xyz is None or (e is not None and (best_e is None or e < best_e)):
             best_xyz = Chem.MolToXYZBlock(combined, confId=0)
             best_e = e if e is not None else best_e
@@ -367,6 +374,7 @@ _MC_STEPS_LARGE = 260
 _MC_LARGE_ATOMS = 50
 # gfn2 单点复评的原子数上限（超过则用 GFN-FF 能量直接排名，省时）
 _MC_SP_MAX_ATOMS = 60
+MAX_RELAX_CANDIDATES = 3
 
 # 卤键模板：卤素（客体 B）→ 给体原子（主体 A 的 N/O/S）目标距离（Å）
 _HALOGENS = {9: 2.80, 17: 3.00, 35: 3.10, 53: 3.25}
@@ -429,6 +437,144 @@ def _ring_frame(pos, ring_idx):
     return cen, n / (np.linalg.norm(n) + 1e-12)
 
 
+def _axis_rotation(axis, radians: float):
+    import numpy as np
+
+    x, y, z = axis
+    cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    return np.eye(3) + np.sin(radians) * cross + (1 - np.cos(radians)) * (cross @ cross)
+
+
+def _surface_poses(mol_a: Chem.Mol, mol_b: Chem.Mol, n: int, seed: int) -> list:
+    """Approach individual sites along a ray until the first van der Waals contact."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    a = mol_a.GetConformer().GetPositions()
+    b = mol_b.GetConformer().GetPositions()
+    b -= b.mean(axis=0)
+    centroid = a.mean(axis=0)
+    table = Chem.GetPeriodicTable()
+    radii_a = np.array([table.GetRvdw(atom.GetAtomicNum()) for atom in mol_a.GetAtoms()])
+    radii_b = np.array([table.GetRvdw(atom.GetAtomicNum()) for atom in mol_b.GetAtoms()])
+    contact_squared = (0.95 * (radii_a[:, None] + radii_b[None, :])) ** 2
+    sites = [atom.GetIdx() for atom in mol_a.GetAtoms() if atom.GetAtomicNum() != 1]
+    sites = rng.permutation(sites or list(range(len(a))))
+    out = []
+    for i in range(n):
+        anchor = a[sites[i % len(sites)]]
+        direction = anchor - centroid + rng.normal(0, 0.7, size=3)
+        direction /= np.linalg.norm(direction)
+        axis = rng.normal(size=3)
+        axis /= np.linalg.norm(axis)
+        spun = b @ _axis_rotation(axis, rng.uniform(0, 2 * np.pi)).T
+        offset = a[:, None, :] - (spun + anchor)[None, :, :]
+        projection = offset @ direction
+        discriminant = contact_squared - ((offset ** 2).sum(axis=2) - projection ** 2)
+        along_ray = discriminant >= 0
+        distance = ((projection[along_ray] + np.sqrt(discriminant[along_ray])).max()
+                    if along_ray.any() else projection.max())
+        out.append(spun + anchor + max(0.0, float(distance)) * direction)
+    return out
+
+
+def _hydrogen_bond_poses(mol_a: Chem.Mol, mol_b: Chem.Mol) -> list[tuple]:
+    import numpy as np
+
+    def sites(mol):
+        donors = [(atom.GetIdx(), neighbor.GetIdx()) for atom in mol.GetAtoms()
+                  if atom.GetAtomicNum() in (7, 8) for neighbor in atom.GetNeighbors()
+                  if neighbor.GetAtomicNum() == 1]
+        acceptors = [match[0] for match in mol.GetSubstructMatches(Lipinski.HAcceptorSmarts)]
+        if not acceptors and mol.GetNumAtoms() == 3 and mol.GetAtomWithIdx(0).GetAtomicNum() == 8:
+            acceptors = [0]  # The Lipinski query excludes water.
+        first = dict(reversed(donors))
+        donors.sort(key=lambda pair: pair[1] != first[pair[0]])
+        return donors[:4], acceptors[:4]
+
+    def unit(vector):
+        return vector / max(np.linalg.norm(vector), 1e-12)
+
+    a = mol_a.GetConformer().GetPositions()
+    b = mol_b.GetConformer().GetPositions()
+    center_a, center_b = a.mean(axis=0), b.mean(axis=0)
+    da, aa = sites(mol_a)
+    db, ab = sites(mol_b)
+    table = Chem.GetPeriodicTable()
+    cov_a = np.array([table.GetRcovalent(atom.GetAtomicNum()) for atom in mol_a.GetAtoms()])
+    cov_b = np.array([table.GetRcovalent(atom.GetAtomicNum()) for atom in mol_b.GetAtoms()])
+    clearance = 1.20 * (cov_a[:, None] + cov_b[None, :])
+    single: list[tuple[float, np.ndarray]] = []
+    double: list[tuple[float, np.ndarray]] = []
+
+    def keep(pool, pose, penalty=0.0):
+        gap = float((np.linalg.norm(a[:, None] - pose[None, :], axis=2) - clearance).min())
+        if gap >= 0:
+            pool.append((penalty - min(gap, 0.35), pose))
+
+    def place_single(relative, axis, align, origin):
+        for distance in (1.85, 2.15):
+            pivot = origin + distance * axis
+            for angle in (0, 2 * np.pi / 3, 4 * np.pi / 3):
+                keep(single, relative @ (_axis_rotation(axis, angle) @ align).T + pivot)
+
+    for donor, hydrogen in da:
+        axis = unit(a[hydrogen] - a[donor])
+        for acceptor in ab:
+            align = _rotation_aligning(b[acceptor] - center_b, -axis)
+            place_single(b - b[acceptor], axis, align, a[hydrogen])
+
+            # Fix A–H···B first. Locate B–H on the intersection of two spheres,
+            # one about the B acceptor and one about the A acceptor.
+            pivot = a[hydrogen] + 1.9 * axis
+            for second_acceptor in aa:
+                if second_acceptor == donor:
+                    continue
+                offset = a[second_acceptor] - pivot
+                gap = np.linalg.norm(offset)
+                if gap < 1e-6:
+                    continue
+                w = offset / gap
+                perpendicular = unit(np.cross(w, np.eye(3)[np.argmin(np.abs(w))]))
+                for second_donor, second_h in db:
+                    if second_donor == acceptor:
+                        continue
+                    leg = b[second_h] - b[acceptor]
+                    length = np.linalg.norm(leg)
+                    if length < 1e-6:
+                        continue
+                    cosine = (gap ** 2 + length ** 2 - 1.9 ** 2) / (2 * gap * length)
+                    if abs(cosine) > 1:
+                        continue
+                    for azimuth in np.linspace(0, 2 * np.pi, 8, endpoint=False):
+                        target = cosine * w + np.sqrt(1 - cosine ** 2) * (_axis_rotation(w, azimuth) @ perpendicular)
+                        align_leg = _rotation_aligning(leg, target)
+                        for roll in np.linspace(0, 2 * np.pi, 6, endpoint=False):
+                            pose = (b - b[acceptor]) @ (_axis_rotation(target, roll) @ align_leg).T + pivot
+                            alignment = unit(pose[second_h] - pose[second_donor]) @ unit(a[second_acceptor] - pose[second_h])
+                            if alignment >= 0.70:
+                                keep(double, pose, 0.4 * (1 - alignment))
+
+    for acceptor in aa:
+        axis = unit(a[acceptor] - center_a)
+        if np.linalg.norm(axis) < 1e-6:
+            axis = np.array([1.0, 0.0, 0.0])
+        for donor, hydrogen in db:
+            align = _rotation_aligning(b[hydrogen] - b[donor], -axis)
+            place_single(b - b[hydrogen], axis, align, a[acceptor])
+
+    out = []
+    for kind, pool in (("template_double_hbond", double), ("template_hbond", single)):
+        picked = []
+        for _, pose in sorted(pool, key=lambda item: item[0]):
+            if all(np.sqrt(np.mean((pose - prior) ** 2)) > 0.4 for prior in picked):
+                picked.append(pose)
+                out.append((kind, pose))
+            if len(picked) == 4:
+                break
+    return out
+
+
 def _motif_templates(mol_a: Chem.Mol, mol_b: Chem.Mol) -> list[tuple]:
     """基序模板初猜（确定性，无随机）：返回 [(kind, pos_b), ...]。
 
@@ -458,12 +604,12 @@ def _motif_templates(mol_a: Chem.Mol, mol_b: Chem.Mol) -> list[tuple]:
 
         # π-π 平行错位堆叠（两个错位方向各一个）
         r_align = _rotation_aligning(n_b, n_a)
-        for lat in (1.6, -1.6):
-            target = cen_ra + n_a * 3.4 + in_plane * lat
-            rot = (pos_b0 - cen_b0) @ r_align.T
+        for side, lat, turn in ((1, 1.6, 0), (1, -1.6, np.pi / 3), (-1, 1.6, np.pi / 2)):
+            target = cen_ra + side * n_a * 3.4 + in_plane * lat
+            rot = (pos_b0 - cen_b0) @ (_axis_rotation(n_a, turn) @ r_align).T
             ring_c = rot[list(ring_b)].mean(axis=0)
             out.append(("template_pi_stack", rot + (target - ring_c),
-                        np.array(n_a)))
+                        side * n_a))
 
         # T 型：B 面内轴 → A 法向，B 法向 ⊥ A 法向，环心距 4.9 Å
         rb_pts = np.asarray(pos_b0)[list(ring_b)]
@@ -556,22 +702,12 @@ def _motif_templates(mol_a: Chem.Mol, mol_b: Chem.Mol) -> list[tuple]:
                 break
             pos_b = pos_b + push * 0.4
         cleaned.append((kind, pos_b))
-    return cleaned
+    return _hydrogen_bond_poses(mol_a, mol_b) + cleaned
 
 
 def _uff_single_point(mol: Chem.Mol) -> float | None:
     """组合体 UFF 单点能量（不优化）；不可用返回 None。"""
-    try:
-        ff = AllChem.UFFGetMoleculeForceField(mol, confId=0)
-        return float(ff.CalcEnergy())
-    except Exception:
-        pass
-    try:
-        props = AllChem.MMFFGetMoleculeProperties(mol)
-        ff = AllChem.MMFFGetMoleculeForceField(mol, props, confId=0)
-        return float(ff.CalcEnergy())
-    except Exception:
-        return None
+    return _forcefield_energy(mol, 0, optimize=False, interfragment=True)
 
 
 def _mc_orientations(mol_a: Chem.Mol, mol_b: Chem.Mol, n_out: int, seed: int
@@ -610,7 +746,7 @@ def _mc_orientations(mol_a: Chem.Mol, mol_b: Chem.Mol, n_out: int, seed: int
         return _uff_single_point(combined)
 
     # 初始态：随机取向（与 _orientations 同口径，保证不重叠出发）
-    cur = _orientations(mol_a, mol_b, 1, seed)[0]
+    cur = _surface_poses(mol_a, mol_b, 1, seed)[0]
     e_cur = energy_of(cur)
     if e_cur is None:
         return []
@@ -672,17 +808,33 @@ def _mc_orientations(mol_a: Chem.Mol, mol_b: Chem.Mol, n_out: int, seed: int
     return [snapshots[i] for i in picked]
 
 
+def _alternate_conformer(reference: Chem.Mol, seed: int) -> Chem.Mol | None:
+    """Return one low-force-field-energy conformer distinct in heavy-atom geometry."""
+    mol = Chem.RemoveHs(reference)
+    if Lipinski.NumRotatableBonds(mol) < 2:
+        return None
+    embedded = _embed_mol(mol, n_confs=5, seed=seed)
+    if embedded is None:
+        return None
+    ranks = []
+    for conformer in embedded.GetConformers():
+        cid = conformer.GetId()
+        energy = _forcefield_energy(embedded, cid)
+        ranks.append((energy if energy is not None else float("inf"), cid))
+    heavy = Chem.RemoveHs(embedded)
+    for _, cid in sorted(ranks):
+        if AllChem.AlignMol(heavy, mol, prbCid=cid) >= 0.40:
+            alternative = Chem.Mol(embedded)
+            alternative.RemoveAllConformers()
+            alternative.AddConformer(embedded.GetConformer(cid), assignId=True)
+            return alternative
+    return None
+
+
 def sample_complex_orientations(smiles_a: str, smiles_b: str,
                                 n_samples: int | None = None,
                                 seed: int = 42) -> list[dict]:
-    """复合物多样化初猜采样：基序模板（确定性）+ MC（Metropolis/UFF）。
-
-    返回 [{"kind": str, "xyz": 组合体 UFF 预优化后的 xyz 文本,
-           "uff_e": float|None}, ...]，长度 = n_samples（模板不足时由
-    MC/随机取向补足）。种子固定时结果完全确定（可缓存、可复现）。
-    """
-    import numpy as np
-
+    """Sample contacts and reserve part of the budget for flexible fragments."""
     mol_a = _embed_one(smiles_a, seed=seed)
     mol_b = _embed_one(smiles_b, seed=seed + 1)
     if mol_a is None or mol_b is None:
@@ -690,23 +842,37 @@ def sample_complex_orientations(smiles_a: str, smiles_b: str,
     n_atoms = mol_a.GetNumAtoms() + mol_b.GetNumAtoms()
     n_total = n_samples if n_samples and n_samples > 0 else mc_sample_count(n_atoms)
 
-    cands: list[tuple[str, object]] = list(_motif_templates(mol_a, mol_b))
-    remaining = max(0, n_total - len(cands))
-    if remaining:
-        mc = _mc_orientations(mol_a, mol_b, remaining, seed + 7)
-        cands.extend(("mc", p) for p in mc)
-    if len(cands) < n_total:
-        # MC 不可用（UFF 失败）等兜底：补随机取向
-        extra = _orientations(mol_a, mol_b, n_total - len(cands), seed + 13)
-        cands.extend(("random", np.asarray(p)) for p in extra)
+    groups: dict[str, list] = {}
+    for kind, pose in _motif_templates(mol_a, mol_b):
+        groups.setdefault(kind, []).append(pose)
+    groups["surface"] = _surface_poses(mol_a, mol_b, max(1, n_total // 4), seed + 13)
+    if n_total > 2:
+        groups["mc"] = _mc_orientations(mol_a, mol_b, max(1, n_total // 4), seed + 7)
+    # Round robin keeps one family of templates from using the whole budget.
+    cands = [(kind, poses[rank]) for rank in range(max(map(len, groups.values())))
+             for kind, poses in groups.items() if rank < len(poses)][:n_total]
+    cands.extend(("surface", pose) for pose in
+                 _surface_poses(mol_a, mol_b, n_total - len(cands), seed + 19))
+
+    poses = [(kind, mol_a, mol_b, pos_b) for kind, pos_b in cands]
+    if n_total >= 5:
+        variants = []
+        a_alt = _alternate_conformer(mol_a, seed + 29)
+        b_alt = _alternate_conformer(mol_b, seed + 31)
+        for a, b in ((a_alt, mol_b), (mol_a, b_alt)):
+            if a is None or b is None:
+                continue
+            templates = _motif_templates(a, b)
+            pos_b = templates[0][1] if templates else _surface_poses(a, b, 1, seed + 37)[0]
+            variants.append(("internal_conformer", a, b, pos_b))
+        if variants:
+            poses[-len(variants):] = variants
 
     out: list[dict] = []
-    for kind, pos_b in cands[:n_total]:
-        combined = _combined_with_b(mol_a, mol_b, pos_b)
-        e = _forcefield_energy(combined, 0)  # UFF 预优化（松弛接触）
-        out.append({"kind": kind,
-                    "xyz": Chem.MolToXYZBlock(combined, confId=0),
-                    "uff_e": e})
+    for kind, a, b, pos_b in poses:
+        combined = _combined_with_b(a, b, pos_b)
+        out.append({"kind": kind, "xyz": Chem.MolToXYZBlock(combined, confId=0),
+                    "uff_e": _uff_single_point(combined)})
     if not out:
         raise DftError("复合物 3D 构象生成失败：两单体组合可能难以嵌入同一空间")
     return out
@@ -721,6 +887,27 @@ def _check_elements(mol: Chem.Mol) -> None:
             raise DftError(
                 f"单体包含 xTB 不支持的元素 {atom.GetSymbol()}（Z={z}），"
                 f"当前引擎仅覆盖 Z≤{_XTB_MAX_Z}")
+
+
+def fragment_atom_counts(smiles_a: str, smiles_b: str, xyz: str | None = None) -> tuple[int, int]:
+    """The application submits each fragment as neutral and closed-shell."""
+    counts = []
+    for smiles in (smiles_a, smiles_b):
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            raise DftError("无法解析复合物的片段 SMILES")
+        if len(Chem.GetMolFrags(mol)) != 1:
+            raise DftError("主体与客体各需为一个连通分子")
+        if Chem.GetFormalCharge(mol) or any(atom.GetNumRadicalElectrons() for atom in mol.GetAtoms()):
+            raise DftError("当前计算支持中性闭壳层片段，请核对电荷和自由基")
+        counts.append(Chem.AddHs(mol).GetNumAtoms())
+    if xyz is not None:
+        try:
+            geometry.match_fragments(xyz, smiles_a, smiles_b)
+            geometry.inspect_complex(xyz, xyz, counts[0])
+        except ValueError as exc:
+            raise DftError(f"外部初猜几何无效：{exc}") from exc
+    return counts[0], counts[1]
 
 
 def _classify_failure(stdout: str, stderr: str, returncode: int | None) -> str:
@@ -763,6 +950,12 @@ def _run_xtb(xyz_block: str, args: list[str], cwd: Path, timeout: int,
         raise DftError("未安装计算引擎：未找到 xtb 二进制（vendor/xtb/bin/xtb.exe），"
                        "无法执行量子化学计算")
 
+    try:
+        atom_count = len(geometry.read_xyz(xyz_block)[0])
+    except ValueError as exc:
+        raise DftError(f"xTB 初始几何无效：{exc}") from exc
+    optimize_geometry = opt and atom_count > 1
+
     cwd.mkdir(parents=True, exist_ok=True)
     input_path = cwd / "input.xyz"
     input_path.write_text(xyz_block, encoding="utf-8")
@@ -772,7 +965,7 @@ def _run_xtb(xyz_block: str, args: list[str], cwd: Path, timeout: int,
     env.setdefault("OMP_NUM_THREADS", "4")
     env.setdefault("OMP_STACKSIZE", "1G")
 
-    cmd = [str(exe), "input.xyz", *(["--opt"] if opt else []), *args]
+    cmd = [str(exe), "input.xyz", *(["--opt"] if optimize_geometry else []), *args]
     creationflags = 0
     if sys.platform == "win32":
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -805,16 +998,20 @@ def _run_xtb(xyz_block: str, args: list[str], cwd: Path, timeout: int,
     stdout = stdout or ""
     stderr = stderr or ""
     # 注意：xtb 的 "normal termination of xtb" 打在 stderr，能量等在 stdout
-    if "normal termination of xtb" not in (stdout + stderr):
+    output = f"{stdout}\n{stderr}".lower()
+    if proc.returncode != 0 or "normal termination of xtb" not in output:
         raise DftError(_classify_failure(stdout, stderr, proc.returncode))
-
-    opt_xyz = None
-    opt_path = cwd / "xtbopt.xyz"
-    if opt_path.is_file():
-        try:
-            opt_xyz = opt_path.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            opt_xyz = None
+    if not optimize_geometry:
+        return stdout, xyz_block if opt else None
+    if ("geometry optimization converged" not in output
+            or "failed to converge geometry optimization" in output
+            or (cwd / "NOT_CONVERGED").is_file()):
+        raise DftError("xTB 几何优化未收敛，可尝试其他初猜或检查片段接触")
+    try:
+        opt_xyz = (cwd / "xtbopt.xyz").read_text(encoding="utf-8")
+        geometry.validate_atom_order(xyz_block, opt_xyz)
+    except (OSError, ValueError) as exc:
+        raise DftError(f"xTB 未返回有效的优化后几何：{exc}") from exc
     return stdout, opt_xyz
 
 
@@ -822,19 +1019,9 @@ def screen_complex_xtb(smiles_a: str, smiles_b: str, workdir: Path,
                        n_samples: int | None = None, seed: int = 42,
                        on_stage=None,
                        cancel_event: threading.Event | None = None) -> dict:
-    """MC/模板多样化初猜 → xTB 分级筛选 → 最优复合物几何（对标文献 MC 流程）。
+    """Loosely relax poses and shortlist distinct contacts at one energy level."""
+    import numpy as np
 
-    流程：sample_complex_orientations 生成 N 个初猜（基序模板 + Metropolis MC）
-    → 每个初猜 GFN-FF 快速优化松弛 → 小体系（≤_MC_SP_MAX_ATOMS 原子）再用
-    GFN2-xTB 单点复评排名，大体系直接按 GFN-FF 能量排名 → 取能量最低者。
-
-    Returns:
-        {"best_xyz": 筛选最优几何（GFN-FF 优化后，可直接交 gfn2 精修）,
-         "best_kind": 最优候选来源（template_pi_stack / mc / …）,
-         "screen_level": "gfn2sp" | "gfnff",
-         "n_samples": 实际候选数,
-         "trials": [{kind, e_rank_hartree, elapsed_sec}, ...]}
-    """
     def stage(hint: str) -> None:
         if on_stage is not None:
             try:
@@ -844,54 +1031,64 @@ def screen_complex_xtb(smiles_a: str, smiles_b: str, workdir: Path,
 
     candidates = sample_complex_orientations(smiles_a, smiles_b,
                                              n_samples=n_samples, seed=seed)
+    n_a, _ = fragment_atom_counts(smiles_a, smiles_b)
     n_atoms = _xyz_atom_count(candidates[0]["xyz"])
     use_sp = n_atoms <= _MC_SP_MAX_ATOMS
     screen_level = "gfn2sp" if use_sp else "gfnff"
-    stage(f"取向采样完成（{len(candidates)} 个初猜：基序模板 + Monte Carlo），"
+    stage(f"取向采样完成（{len(candidates)} 个初猜），"
           "正在逐一快速筛选…")
 
     trials: list[dict] = []
-    best_xyz: str | None = None
-    best_e: float | None = None
-    best_kind = ""
-    ff_args = METHODS["gfnff"]["args"]
+    ranked: list[dict] = []
+    ff_args = ["loose", *METHODS["gfnff"]["args"]]
     g2_args = METHODS["gfn2"]["args"]
     t_ff = method_timeout("gfnff")
     t_g2 = method_timeout("gfn2")
     for i, cand in enumerate(candidates):
         t0 = time.time()
         wd = workdir / f"cand_{i:02d}_{cand['kind']}"
+        identity = {"id": f"pose-{i + 1}", "kind": cand["kind"]}
         try:
             out_ff, xyz_ff = _run_xtb(cand["xyz"], ff_args, wd / "gfnff", t_ff,
                                       **_cancel_kwargs(cancel_event))
             e_ff = parse_energy(out_ff)
-            xyz_use = xyz_ff or cand["xyz"]
-            if e_ff is None:
-                raise DftError("GFN-FF 未给出能量")
+            if e_ff is None or xyz_ff is None:
+                raise DftError("GFN-FF 未给出有效能量或几何")
+            quality = geometry.inspect_complex(cand["xyz"], xyz_ff, n_a)
             e_rank = e_ff
             if use_sp:
-                out_sp, _ = _run_xtb(xyz_use, g2_args, wd / "gfn2sp", t_g2,
+                out_sp, _ = _run_xtb(xyz_ff, g2_args, wd / "gfn2sp", t_g2,
                                      opt=False, **_cancel_kwargs(cancel_event))
-                e_sp = parse_energy(out_sp)
-                if e_sp is not None:
-                    e_rank = e_sp
+                e_rank = parse_energy(out_sp)
+                if e_rank is None:
+                    raise DftError("GFN2 单点未给出能量")
         except JobCancelledError:
             raise
-        except DftError as exc:
-            trials.append({"kind": cand["kind"], "error": str(exc)[:200],
+        except (DftError, ValueError) as exc:
+            trials.append({**identity, "error": str(exc)[:200],
                            "elapsed_sec": round(time.time() - t0, 1)})
             continue
-        trials.append({"kind": cand["kind"], "e_rank_hartree": e_rank,
+        trials.append({**identity, "e_rank_hartree": e_rank, **quality,
                        "elapsed_sec": round(time.time() - t0, 1)})
-        if best_e is None or e_rank < best_e:
-            best_xyz, best_e, best_kind = xyz_use, e_rank, cand["kind"]
-    if best_xyz is None:
-        raise DftError("取向筛选全部失败：xtb 对所有初猜均未给出有效能量")
-    stage(f"取向筛选完成：最优初猜来自 {best_kind}"
-          f"（{screen_level} 口径，共 {len(trials)} 个候选）")
-    return {"best_xyz": best_xyz, "best_kind": best_kind,
+        ranked.append({**identity, "xyz": xyz_ff, "initial_xyz": cand["xyz"],
+                       "e_rank_hartree": e_rank, **quality})
+    if not ranked:
+        raise DftError(f"取向筛选全部失败：{trials[0]['error']}")
+    ranked.sort(key=lambda item: (item["contact"] == "separated", item["e_rank_hartree"]))
+    selected, fingerprints = [], []
+    for candidate in ranked:
+        distances = np.sort(geometry.contact_distances(candidate["xyz"], n_a), axis=None)
+        if any(np.sqrt(np.mean((distances - prior) ** 2)) < 0.35 for prior in fingerprints):
+            continue
+        selected.append(candidate)
+        fingerprints.append(distances)
+        if len(selected) == MAX_RELAX_CANDIDATES:
+            break
+    best = selected[0]
+    stage(f"取向筛选完成，保留 {len(selected)} 个不同构型进入精修")
+    return {"best_xyz": best["xyz"], "best_kind": best["kind"],
             "screen_level": screen_level, "n_samples": len(candidates),
-            "trials": trials}
+            "trials": trials, "candidates": selected}
 
 
 # ---------------------------------------------------------------- 主管线
@@ -931,6 +1128,64 @@ def _fragment_ranges(n_a: int, n_total: int) -> dict:
     xtb 优化不改变原子顺序，故该区间对优化后几何同样有效。
     """
     return {"a": [0, n_a], "b": [n_a, n_total]}
+
+
+def relax_complex(smiles_a: str, smiles_b: str, method: str, workdir: Path,
+                  *, n_a: int, n_samples: int | None, complex_xyz: str | None,
+                  on_stage, cancel_event: threading.Event | None = None) -> tuple[str, str, dict, dict | None]:
+    """Run final xTB relaxation on each shortlisted pose at the same method."""
+    sampling = None
+    if complex_xyz is not None:
+        origin = "external"
+        initial = complex_xyz
+    elif _use_mc_screening(method, n_samples):
+        origin = "sampled"
+        info = screen_complex_xtb(smiles_a, smiles_b, workdir / "screen", n_samples=n_samples,
+                                  on_stage=on_stage, **_cancel_kwargs(cancel_event))
+        candidates = info["candidates"]
+        sampling = {key: info[key] for key in ("n_samples", "best_kind", "screen_level", "trials")}
+    else:
+        origin = "single_guess"
+        initial = embed_complex_xyz(smiles_a, smiles_b)
+    if sampling is None:
+        candidates = [{"id": "pose-1", "kind": origin, "xyz": initial, "initial_xyz": initial}]
+
+    completed, attempts = [], []
+    args = METHODS[method]["args"]
+    timeout = method_timeout(method)
+    for i, candidate in enumerate(candidates, 1):
+        attempt = {"id": candidate["id"], "kind": candidate["kind"]}
+        attempts.append(attempt)
+        on_stage(f"正在优化复合物几何（{i}/{len(candidates)}）…")
+        directory = workdir / "complex"
+        if len(candidates) > 1:
+            directory = workdir / candidate["id"] / "complex"
+        try:
+            stdout, final = _run_xtb(candidate["xyz"], args, directory, timeout,
+                                     **_cancel_kwargs(cancel_event))
+            energy = parse_energy(stdout)
+            if energy is None:
+                raise DftError("xTB 输出中未找到总能量")
+            if final is None:
+                raise DftError("xTB 未给出有效的复合物几何")
+            quality = geometry.inspect_complex(candidate["initial_xyz"], final, n_a)
+        except JobCancelledError:
+            raise
+        except (DftError, ValueError) as exc:
+            attempt.update(status="failed", error=str(exc))
+            continue
+        attempt.update(status="converged", e_hartree=energy, xyz=final,
+                       initial_xyz=candidate["initial_xyz"], **quality)
+        completed.append((attempt, candidate, stdout, final, quality))
+    if not completed:
+        raise DftError(f"复合物几何优化全部失败（{len(attempts)} 个初猜）：{attempts[0]['error']}")
+    attempt, candidate, stdout, final, quality = min(
+        completed, key=lambda item: (item[0]["contact"] == "separated", item[0]["e_hartree"]))
+    provenance = {"source": origin, "initial_xyz": candidate["initial_xyz"],
+                  "level": method, "status": "converged", "selected_pose": attempt["id"], **quality}
+    if sampling is not None:
+        sampling.update(best_kind=candidate["kind"], relaxation_method=method, relaxations=attempts)
+    return stdout, final, provenance, sampling
 
 
 def compute_binding(ald_smiles: str, amine_smiles: str, method: str = "gfn2",
@@ -1009,6 +1264,8 @@ def compute_binding(ald_smiles: str, amine_smiles: str, method: str = "gfn2",
     mol_x = Chem.MolFromSmiles(x_smiles)
     if mol_x is not None:
         _check_elements(mol_x)
+    n_d, n_x = fragment_atom_counts(dimer_smiles, x_smiles, complex_xyz)
+    n_atoms = n_d + n_x
 
     if jobs_root is None:
         jobs_root = runtime_config.user_data_root() / "dft_jobs"
@@ -1040,29 +1297,11 @@ def compute_binding(ald_smiles: str, amine_smiles: str, method: str = "gfn2",
                                 **_cancel_kwargs(cancel_event))
 
         stage("正在构造 D·X 复合物初猜…")
-        sampling = None
-        if complex_xyz is not None:
-            # 外部提供的初猜（手动摆放 / 构象采样产物）：跳过取向采样与自动初猜
-            stage("使用外部提供的 D·X 复合物几何（手动摆放 / 构象采样）…")
-            xyz_c = complex_xyz
-        elif _use_mc_screening(method, n_samples):
-            info = screen_complex_xtb(dimer_smiles, x_smiles,
-                                      job_dir / "screen",
-                                      n_samples=n_samples, on_stage=stage,
-                                      **_cancel_kwargs(cancel_event))
-            xyz_c = info["best_xyz"]
-            sampling = {"n_samples": info["n_samples"],
-                        "best_kind": info["best_kind"],
-                        "screen_level": info["screen_level"]}
-        else:
-            xyz_c = embed_complex_xyz(dimer_smiles, x_smiles)
-        n_atoms = _xyz_atom_count(xyz_c)
         if n_atoms > LARGE_SYSTEM_ATOMS:
             stage(f"体系较大（复合物 {n_atoms} 个原子），预计耗时较长，请耐心等待…")
-        else:
-            stage("正在优化 D·X 复合物几何…")
-        out_c, opt_xyz = _run_xtb(xyz_c, args, job_dir / "complex", timeout,
-                                  **_cancel_kwargs(cancel_event))
+        out_c, opt_xyz, geo, sampling = relax_complex(
+            dimer_smiles, x_smiles, method, job_dir, n_a=n_d, n_samples=n_samples,
+            complex_xyz=complex_xyz, on_stage=stage, cancel_event=cancel_event)
 
         stage("正在解析计算结果…")
         e_d, e_x, e_c = (parse_energy(out_d), parse_energy(out_x),
@@ -1103,13 +1342,11 @@ def compute_binding(ald_smiles: str, amine_smiles: str, method: str = "gfn2",
                              "complex": parse_dipole_debye(out_c)},
             "complex_atom_count": n_atoms,
             # 原子计数口径：复合物 = 二聚体 + X；self_stack 时 X=二聚体自身 → complex = 2×dimer
-            "atom_budget": {"dimer": _xyz_atom_count(xyz_d),
-                            "x": n_atoms - _xyz_atom_count(xyz_d),
-                            "complex": n_atoms},
-            "complex_xyz": opt_xyz or xyz_c,
-            # 复合物 xyz 片段区间：a=二聚体 [0,n_d)，b=X [n_d,total)
-            "fragment_ranges": _fragment_ranges(_xyz_atom_count(xyz_d), n_atoms),
-            # MC 取向采样信息（gfn2 档默认启用；旧单取向口径为 None）
+            "atom_budget": {"dimer": n_d, "x": n_x, "complex": n_atoms},
+            "complex_xyz": opt_xyz,
+            "fragment_ranges": _fragment_ranges(n_d, n_atoms),
+            "geometry": geo,
+            "energy_definition": "relaxed_fragments",
             "sampling": sampling,
             "elapsed_sec": round(time.time() - started, 2),
         }
@@ -1149,6 +1386,8 @@ def compute_pair_binding(smiles_a: str, smiles_b: str, method: str = "gfn2",
         mol = Chem.MolFromSmiles(canon)
         if mol is not None:
             _check_elements(mol)
+    n_a, n_b = fragment_atom_counts(canon_a, canon_b, complex_xyz)
+    n_atoms = n_a + n_b
 
     if xtb_binary() is None:
         raise DftError("未安装计算引擎：未找到 xtb 二进制（vendor/xtb/bin/xtb.exe），"
@@ -1191,28 +1430,11 @@ def compute_pair_binding(smiles_a: str, smiles_b: str, method: str = "gfn2",
                                 **_cancel_kwargs(cancel_event))
 
         stage("正在构造 A···B 复合物初猜…")
-        sampling = None
-        if complex_xyz is not None:
-            # 外部提供的初猜（手动摆放 / 构象采样产物）：跳过取向采样与自动初猜
-            stage("使用外部提供的 A···B 复合物几何（手动摆放 / 构象采样）…")
-            xyz_c = complex_xyz
-        elif _use_mc_screening(method, n_samples):
-            info = screen_complex_xtb(canon_a, canon_b, job_dir / "screen",
-                                      n_samples=n_samples, on_stage=stage,
-                                      **_cancel_kwargs(cancel_event))
-            xyz_c = info["best_xyz"]
-            sampling = {"n_samples": info["n_samples"],
-                        "best_kind": info["best_kind"],
-                        "screen_level": info["screen_level"]}
-        else:
-            xyz_c = embed_complex_xyz(canon_a, canon_b)
-        n_atoms = _xyz_atom_count(xyz_c)
         if n_atoms > LARGE_SYSTEM_ATOMS:
             stage(f"体系较大（复合物 {n_atoms} 个原子），预计耗时较长，请耐心等待…")
-        else:
-            stage("正在优化 A···B 复合物几何…")
-        out_c, opt_xyz = _run_xtb(xyz_c, args, job_dir / "complex", timeout,
-                                  **_cancel_kwargs(cancel_event))
+        out_c, opt_xyz, geo, sampling = relax_complex(
+            canon_a, canon_b, method, job_dir, n_a=n_a, n_samples=n_samples,
+            complex_xyz=complex_xyz, on_stage=stage, cancel_event=cancel_event)
 
         stage("正在解析计算结果…")
         e_a, e_b, e_c = (parse_energy(out_a), parse_energy(out_b),
@@ -1249,12 +1471,11 @@ def compute_pair_binding(smiles_a: str, smiles_b: str, method: str = "gfn2",
                              "complex": parse_dipole_debye(out_c)},
             "complex_atom_count": n_atoms,
             # pair 模式口径：复合物 = 分子 A + 分子 B（无二聚体生成、不扩大结构）
-            "atom_budget": {"dimer": _xyz_atom_count(xyz_a),
-                            "x": n_atoms - _xyz_atom_count(xyz_a),
-                            "complex": n_atoms},
-            "complex_xyz": opt_xyz or xyz_c,
-            # 复合物 xyz 片段区间：a=分子 A [0,n_a)，b=分子 B [n_a,total)
-            "fragment_ranges": _fragment_ranges(_xyz_atom_count(xyz_a), n_atoms),
+            "atom_budget": {"dimer": n_a, "x": n_b, "complex": n_atoms},
+            "complex_xyz": opt_xyz,
+            "fragment_ranges": _fragment_ranges(n_a, n_atoms),
+            "geometry": geo,
+            "energy_definition": "relaxed_fragments",
             "sampling": sampling,
             "elapsed_sec": round(time.time() - started, 2),
         }

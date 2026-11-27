@@ -119,7 +119,6 @@ class TestMcSampling:
 # ---------------------------------------------------------------- xTB 分级筛选（假 xtb）
 
 OUT_SP = "| TOTAL ENERGY  {e:.10f} Eh   |\n normal termination of xtb\n"
-FAKE_XYZ = "3\ncomplex\nC 0.0 0.0 0.0\nN 1.4 0.0 0.0\nO 2.5 0.0 0.0\n"
 
 
 @pytest.fixture()
@@ -136,13 +135,13 @@ def fake_xtb_screen(monkeypatch, tmp_path):
             base = -50.0 - idx * 0.01  # cand_00 最差，序号大者优
             if cwd.name == "gfn2sp":
                 base -= 0.001
-            return OUT_SP.format(e=base), (FAKE_XYZ if cwd.name == "gfnff"
+            return OUT_SP.format(e=base), (xyz_block if cwd.name == "gfnff"
                                            else None)
         # 主管线目录
         stdout = {"a": OUT_SP.format(e=-10.0), "b": OUT_SP.format(e=-8.0),
                   "dimer": OUT_SP.format(e=-10.0), "x": OUT_SP.format(e=-8.0),
                   "complex": OUT_SP.format(e=-18.005)}[cwd.name]
-        return stdout, FAKE_XYZ if cwd.name in ("complex",) else None
+        return stdout, xyz_block if cwd.name == "complex" else None
 
     monkeypatch.setattr(engine, "_run_xtb", _fake)
     return calls
@@ -185,8 +184,10 @@ class TestScreening:
         assert r["sampling"] is not None
         assert r["sampling"]["n_samples"] == 4
         assert r["sampling"]["screen_level"] == "gfn2sp"
-        # 4 候选 × (gfnff + gfn2sp) + a + b + complex = 11 次
-        assert len(fake_xtb_screen) == 11
+        relaxations = r["sampling"]["relaxations"]
+        assert 1 <= len(relaxations) <= engine.MAX_RELAX_CANDIDATES
+        assert len(fake_xtb_screen) == 4 * 2 + 2 + len(relaxations)
+        assert any(attempt["id"] == r["geometry"]["selected_pose"] for attempt in relaxations)
         # 结合能口径不变：complex - a - b
         assert r["e_bind_hartree"] == pytest.approx(-0.005, abs=1e-9)
 
@@ -209,12 +210,13 @@ class TestScreening:
 
 class TestSamplerCacheTag:
     def test_tag_rules(self):
-        assert dft_jobs._sampler_tag("xtb", "gfnff", None) is None
-        assert dft_jobs._sampler_tag("xtb", "gfnff", 12) is None
-        assert dft_jobs._sampler_tag("xtb", "gfn2", None) == "mc0"
-        assert dft_jobs._sampler_tag("xtb", "gfn2", 8) == "mc8"
-        assert dft_jobs._sampler_tag("psi4", "wb97xd3bj_svp", None) == "mc0"
-        assert dft_jobs._sampler_tag("psi4", "b3lyp_631gdp", 16) == "mc16"
+        fast = dft_jobs._sampler_tag("xtb", "gfnff", None)
+        assert fast == dft_jobs._sampler_tag("xtb", "gfnff", 12)
+        assert fast.startswith("geometry-")
+        assert "auto:" in dft_jobs._sampler_tag("xtb", "gfn2", None)
+        assert "samples:8" in dft_jobs._sampler_tag("xtb", "gfn2", 8)
+        assert "auto:" in dft_jobs._sampler_tag("psi4", "wb97xd3bj_svp", None)
+        assert "samples:16" in dft_jobs._sampler_tag("psi4", "b3lyp_631gdp", 16)
 
     def test_cache_key_tag_isolates(self):
         k_old = dft_cache.cache_key("AAA", "self_stack", "gfn2")

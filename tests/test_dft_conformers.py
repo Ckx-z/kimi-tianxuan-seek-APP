@@ -218,7 +218,7 @@ class TestComplexConformersV152:
             import hashlib
             e = -40.0 - 0.001 * (int(hashlib.sha1(xyz_block.encode()).hexdigest(), 16) % 100)
             return (f"| TOTAL ENERGY {e:.10f} Eh   |\n normal termination of xtb",
-                    None)
+                    xyz_block if opt else None)
         monkeypatch.setattr(engine, "_run_xtb", fake_xtb)
 
         r = client.post("/api/dft/conformers/complex", json={

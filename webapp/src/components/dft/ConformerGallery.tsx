@@ -167,8 +167,7 @@ export default function ConformerGallery({ aSmiles, bSmiles, disabled, onApply }
         </Button>
       </div>
       <p className="text-xs text-muted-foreground">
-        对 A+B 的相对位置与取向采样（表面接触位姿 + 随机取向，top 候选经 gfn2 色散校正
-        松弛）；输出为包含两分子的复合物 3D 坐标。小体系数十秒，大体系数分钟。
+        对结合位点和表面接触采样。候选弛豫后按同一方法的相对能量排列。
       </p>
       {crestHint && engine !== 'rigid' && engine !== 'etkdg' && (
         <p className="text-xs text-warning">
@@ -193,6 +192,7 @@ export default function ConformerGallery({ aSmiles, bSmiles, disabled, onApply }
                 <span className="font-medium tabular-nums">{c.id}</span>
                 <span className="ml-2 tabular-nums text-muted-foreground">
                   ΔE {c.rel_e_kj.toFixed(2)} kJ/mol · {atomCount(c)} 原子（A+B）
+                  {c.energy_method ? ` · ${c.energy_method === 'gfn2' ? 'GFN2' : 'UFF'}` : ''}
                 </span>
               </button>
               <button

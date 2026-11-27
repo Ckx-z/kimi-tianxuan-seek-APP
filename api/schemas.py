@@ -261,6 +261,8 @@ class DftJobCreate(BaseModel):
     optimize: bool | None = Field(
         None, description="仅 psi4 档：是否做 Psi4 全几何优化（缺省 False——"
                           "初猜已是 xTB 预优化几何，直接单点 CP 提速）")
+    psi4_candidates: int = Field(
+        1, ge=1, le=3, description="仅 Psi4 自动初猜：在至多几个不同的 xTB 极小值上比较 CP 单点能")
     threads: int | None = Field(
         None, ge=1, le=32, description="仅 psi4 档：并行线程数"
                                        "（缺省=环境变量 COF_PSI4_THREADS 或配置或 24）")
