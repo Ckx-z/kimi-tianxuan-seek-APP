@@ -301,7 +301,9 @@ class TestProgressApi:
     def test_update_returns_progress(self, rec_dirs):
         fid = client.post("/api/favorites", json={
             "aldehyde_smiles": TP, "amine_smiles": PA}).json()["id"]
-        rid = self._create_via_api(fid, "A1")["record_id"]
+        # v2.20.1：先建一条「已结束且有结果」的记录，再单独改进展为 XRD 已完成
+        # （新规则下"进行中的实验不记结果"，无结果的记录切非进行中会被"结果必填"拦下）
+        rid = self._create_via_api(fid, "A1", FINISHED)["record_id"]
         r = client.put(f"/api/records/{rid}", json={"progress": XRD_DONE})
         assert r.status_code == 200, r.text
         assert r.json()["progress"] == XRD_DONE

@@ -42,8 +42,11 @@ def _create_favorite() -> str:
 
 
 def _create_final(fid: str) -> dict:
+    # v2.20.1：显式声明「实验结束」——新规则下"进行中的实验不记结果"，
+    # 不表态进展会被 REST 层物化为 running 并清空结果，本文件的用例测的是
+    # 「正式（已结束）记录的全字段编辑」，因此必须显式 finished。
     r = client.post("/api/records", json={
-        "favorite_id": fid, "status": "final",
+        "favorite_id": fid, "status": "final", "progress": "finished",
         "experiment_no": "A1", "outcome": "film",
         "strength": "中", "operator": "张三", "notes": "首次尝试",
         "conditions": {"solvent_1": "均三甲苯", "temperature_c": "120"},
@@ -62,7 +65,7 @@ class TestStoreFullEdit:
         from favorites import store as fav_store
         fav = fav_store.add_favorite("O=CC1=C(C=O)C(=O)C(C=O)=C1O", "Nc1ccc(N)cc1")
         rec = rec_store.create_record(
-            favorite_id=fav["id"], status="final",
+            favorite_id=fav["id"], status="final", progress="finished",
             experiment_no="A1", outcome="film", notes="旧备注",
             self_summary="旧总结", mistakes="旧失误")
         rid = rec["record_id"]
@@ -108,7 +111,7 @@ class TestStoreFullEdit:
         from favorites import store as fav_store
         fav = fav_store.add_favorite("O=CC1=C(C=O)C(=O)C(C=O)=C1O", "Nc1ccc(N)cc1")
         rec = rec_store.create_record(
-            favorite_id=fav["id"], status="final",
+            favorite_id=fav["id"], status="final", progress="finished",
             experiment_no="A1", outcome="film")
         with pytest.raises(ValueError):
             rec_store.update_record(rec["record_id"], {"outcome": "unknown"})
