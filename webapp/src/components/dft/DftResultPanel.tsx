@@ -4,7 +4,7 @@
  * 结合能大数字卡 + X 描述 + 二聚体 SMILES 可复制 + 组分描述符表
  * + 结构图（二聚体 / X）+ 3D 结合构象（3Dmol.js，懒加载折叠区块）
  * + 复合物 xyz 下载 + 量化软件输入文件导出（Gaussian .gjf / ORCA .inp）。
- * 固定红线提示（学术诚信底线）常驻底部；多位点单体常驻「示意单点缩合」标注。
+ * 多位点单体标注「示意单点缩合」。
  */
 import { useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -19,7 +19,6 @@ import {
 import { ChevronDown, Copy, FileDown, FileOutput } from 'lucide-react';
 import { toast } from 'sonner';
 import { exportDftInput, type DftBackend, type DftExportFormat, type DftResult } from './api';
-import { doiUrl, openExternal } from '@/lib/external';
 import DftViewer3D from './DftViewer3D';
 
 interface Props {
@@ -185,18 +184,16 @@ export default function DftResultPanel({ result, jobId, compare, onUseCandidate 
             </div>
           </div>
           <p className="mt-2 text-sm text-muted-foreground">
-            {isPsi4 ? 'CP 相互作用能以复合物几何中的片段为参照。'
-              : '结合能为复合物能量减去两个独立弛豫后的片段能量。'}
+            <span className="block">耗时 {result.elapsed_sec.toFixed(1)} s</span>
             {isPsi4 && (
               <span className="block mt-1">
-                方法/基组：{result.psi4_detail?.method ?? 'wb97x-d3bj'} /{' '}
-                {result.psi4_detail?.basis ?? 'def2-svp'}，结合能经 counterpoise（BSSE）校正
-                {result.psi4_detail?.psi4_version ? `；Psi4 ${result.psi4_detail.psi4_version}` : ''}。
+                {result.psi4_detail?.psi4_version && <>Psi4 {result.psi4_detail.psi4_version}{' · '}</>}
+                CP 相互作用能
                 {result.psi4_detail?.e_bind_raw_kcal != null && (
-                  <>未校正参考值：{result.psi4_detail.e_bind_raw_kcal.toFixed(2)} kcal/mol。</>
+                  <>{' · '}未校正 {result.psi4_detail.e_bind_raw_kcal.toFixed(2)} kcal/mol</>
                 )}
                 {result.psi4_detail?.fchk_available && (
-                  <>fchk 检查点文件已生成（可对接 Gaussian 工作流）。</>
+                  <>{' · '}已生成 fchk</>
                 )}
               </span>
             )}
@@ -206,10 +203,6 @@ export default function DftResultPanel({ result, jobId, compare, onUseCandidate 
                 {compare.e_bind_kj.toFixed(2)} kJ/mol（{compare.e_bind_kcal.toFixed(2)} kcal/mol）。两档的能量参照不同。
               </span>
             )}
-            {separated ? '结果几何中两片段已分离。' : bound
-              ? '负值：形成复合物在能量上有利，数值越负结合越强。'
-              : '正值：该初猜取向下复合物能量高于组分之和，结合不利（或构象未找到有利取向）。'}
-            耗时 {result.elapsed_sec.toFixed(1)} s。
             {result.atom_budget && (
               <span className="block mt-1">
                 原子计数（含氢口径）：{isPair ? '分子 A' : '二聚体'} {result.atom_budget.dimer}
@@ -436,57 +429,9 @@ export default function DftResultPanel({ result, jobId, compare, onUseCandidate 
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            <span className="text-xs text-muted-foreground">
-              可用 Avogadro / VMD / GaussView 打开查看，或导出后作为高精度 DFT 复算的输入；
-              导出的输入文件默认电荷 0、自旋多重度 1，提交前请自行检查。
-            </span>
           </div>
         </CardContent>
       </Card>
-
-      {/* 方法引用（v1.5.4：作者/期刊 + DOI 可点击直达原文献） */}
-      {!!result.citations?.length && (
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">方法引用</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <ul className="space-y-1.5 text-xs text-muted-foreground">
-              {result.citations.map((c) => (
-                <li key={c.key}>
-                  <span className="text-foreground/90">{c.label}：</span>
-                  {c.cite}{' '}
-                  {c.doi ? (
-                    <button
-                      type="button"
-                      className="text-gold underline decoration-gold/50 underline-offset-2 hover:decoration-gold"
-                      title={`在浏览器打开 https://doi.org/${c.doi}`}
-                      onClick={() => {
-                        const url = c.url ?? doiUrl(c.doi);
-                        if (url) openExternal(url);
-                      }}
-                    >
-                      DOI: {c.doi}
-                    </button>
-                  ) : (
-                    <span className="text-muted-foreground/70">（暂无 DOI）</span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* 固定红线提示（学术诚信底线，常驻） */}
-      <p className="rounded-lg border border-dashed border-gold/50 bg-gold-muted/40 px-4 py-2 text-xs text-muted-foreground">
-        {isPsi4
-          ? (result.mode === 'pair'
-            // v2.20：pair 模式没有二聚体/客体之分，措辞按实际模型描述
-            ? '学术诚信提示：Psi4 精度档为双分子团簇真 DFT 结果，已做 BSSE 校正；周期性框架级吸附请导出几何/输入文件到超算复算。'
-            : '学术诚信提示：Psi4 精度档为团簇模型（二聚体·客体）真 DFT 结果，已做 BSSE 校正；周期性框架级吸附请导出几何/输入文件到超算复算。')
-          : '学术诚信提示：半经验方法（xTB）结果仅供相对比较，精确能量请切换到 Psi4 精度档或导出输入文件用 DFT 复算。'}
-      </p>
     </div>
   );
 }

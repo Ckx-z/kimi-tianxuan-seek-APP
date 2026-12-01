@@ -23,19 +23,13 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '@/components/ui/tooltip';
-import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { CircleHelp, Trash2 } from 'lucide-react';
+import { Trash2 } from 'lucide-react';
 import { Progress } from '@/components/ui/progress';
 import MonomerInput, { type MonomerValue } from '@/components/query/MonomerInput';
 import StructureSketcher from '@/components/common/StructureSketcher';
@@ -54,6 +48,7 @@ import { appendDftEntry } from '@/components/mine/api';
 import DftResultPanel from '@/components/dft/DftResultPanel';
 import ConformerGallery from '@/components/dft/ConformerGallery';
 import DftPlacementPanel from '@/components/dft/DftPlacementPanel';
+import DftUsageGuide from '@/components/dft/DftUsageGuide';
 import { useDftTask } from '@/components/dft/DftTaskContext';
 import {
   buildDftSnapshot,
@@ -64,7 +59,6 @@ import {
   dftMethodLabel,
   fetchAtomEstimate,
   fetchDftBackends,
-  fetchDftCitations,
   fetchDftDraft,
   fetchDftHistory,
   fetchDftJob,
@@ -75,7 +69,6 @@ import {
   type AtomEstimate,
   type DftBackend,
   type DftBackendsResponse,
-  type DftCitation,
   type DftDraft,
   type DftHistoryEntry,
   type DftMethod,
@@ -85,7 +78,6 @@ import {
   type DftXType,
   type DimerPreview,
 } from '@/components/dft/api';
-import { doiUrl, openExternal } from '@/lib/external';
 import { formatDateTime } from '@/lib/format';
 import { PageHeader } from '@/components/layout/PageHeader';
 
@@ -95,41 +87,6 @@ interface PropsState {
   data: MonomerProps | null;
 }
 const emptyProps: PropsState = { loading: false, error: null, data: null };
-
-/** 方法引用列表（v1.5.4 文献 DOI）：作者/期刊 + 可点击 DOI 直达原文献 */
-function MethodCitationList({ citations }: { citations: DftCitation[] }) {
-  if (!citations || citations.length === 0) return null;
-  return (
-    <div className="mt-2 border-t border-border pt-2">
-      <p className="text-xs font-medium text-muted-foreground">
-        方法引用（点击 DOI 直达原文献）
-      </p>
-      <ul className="mt-1 space-y-1 text-xs leading-relaxed text-muted-foreground">
-        {citations.map((c) => (
-          <li key={c.key}>
-            <span className="text-foreground/90">{c.label}：</span>
-            {c.cite}{' '}
-            {c.doi ? (
-              <button
-                type="button"
-                className="text-gold underline decoration-gold/50 underline-offset-2 hover:decoration-gold"
-                title={`在浏览器打开 https://doi.org/${c.doi}`}
-                onClick={() => {
-                  const url = c.url ?? doiUrl(c.doi);
-                  if (url) openExternal(url);
-                }}
-              >
-                DOI: {c.doi}
-              </button>
-            ) : (
-              <span className="text-muted-foreground/70">（暂无 DOI）</span>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
 
 /** 历史条目回显 → 拼装成 DftResult（旧条目缺二聚体/X 字段时留空兜底） */
 function resultFromHistory(h: DftHistoryEntry): DftResult {
@@ -165,11 +122,11 @@ function resultFromHistory(h: DftHistoryEntry): DftResult {
   };
 }
 
-const X_TYPE_OPTIONS: { value: DftXType; label: string; hint: string }[] = [
-  { value: 'self_stack', label: '自身堆积（二聚体·二聚体）', hint: 'π-π 堆积 / 自聚集倾向，结晶与成膜驱动力' },
-  { value: 'solvent', label: '溶剂分子', hint: '二聚体在溶剂中的分散倾向，成膜环境筛选' },
-  { value: 'other_dimer', label: '另一组单体形成的二聚体', hint: '异质堆积（供体-受体对）' },
-  { value: 'custom', label: '自定义分子', hint: '灵活探索（如基底模型物、调节剂）' },
+const X_TYPE_OPTIONS: { value: DftXType; label: string }[] = [
+  { value: 'self_stack', label: '自身堆积（二聚体·二聚体）' },
+  { value: 'solvent', label: '溶剂分子' },
+  { value: 'other_dimer', label: '另一组单体形成的二聚体' },
+  { value: 'custom', label: '自定义分子' },
 ];
 
 export default function Dft() {
@@ -192,13 +149,6 @@ export default function Dft() {
   const [monoB2, setMonoB2] = useState<MonomerValue>({ smiles: '', name: '' });
   const [customSmiles, setCustomSmiles] = useState('');
   const [method, setMethod] = useState<DftMethod>('gfn2');
-  /** 方法引用注册表（v1.5.4 文献 DOI）：method key → 引用列表；加载失败静默隐藏 */
-  const [citationMap, setCitationMap] = useState<Record<string, DftCitation[]>>({});
-  useEffect(() => {
-    fetchDftCitations()
-      .then((r) => setCitationMap(r.methods ?? {}))
-      .catch(() => setCitationMap({}));
-  }, []);
 
   // ---------- 计算后端：xtb 快速档（默认）| psi4 真 DFT 精度档 ----------
   const [backend, setBackend] = useState<DftBackend>('xtb');
@@ -949,7 +899,8 @@ export default function Dft() {
     <div className="space-y-5">
       <PageHeader
         title="DFT 计算"
-        subtitle="计算「缩合二聚体与第三物质」的结合能，辅助判断堆积 / 溶剂化 / 异质聚集倾向；支持 xTB 半经验快速档与 Psi4 真 DFT 精度档（BSSE 校正）"
+        subtitle="分子团簇的构型筛选与结合能计算"
+        actions={<DftUsageGuide method={result?.method ?? (isPsi4 ? psi4Method : method)} result={result} />}
         accent
       />
 
@@ -1054,14 +1005,9 @@ export default function Dft() {
             <h2 className="text-sm font-semibold text-foreground">第二步：与什么计算结合能（X）</h2>
             <RadioGroup value={xType} onValueChange={(v) => setXType(v as DftXType)} disabled={running}>
               {X_TYPE_OPTIONS.map((opt) => (
-                <div key={opt.value} className="space-y-1">
-                  <div className="flex items-center space-x-2">
-                    <RadioGroupItem value={opt.value} id={`x-${opt.value}`} />
-                    <Label htmlFor={`x-${opt.value}`}>{opt.label}</Label>
-                  </div>
-                  {xType === opt.value && (
-                    <p className="pl-6 text-xs text-muted-foreground">{opt.hint}</p>
-                  )}
+                <div key={opt.value} className="flex items-center space-x-2">
+                  <RadioGroupItem value={opt.value} id={`x-${opt.value}`} />
+                  <Label htmlFor={`x-${opt.value}`}>{opt.label}</Label>
                 </div>
               ))}
             </RadioGroup>
@@ -1132,19 +1078,7 @@ export default function Dft() {
 
           {/* 计算后端：xTB 快速档 / Psi4 精度档 */}
           <div className="space-y-2 rounded-xl border bg-card p-4">
-            <div className="flex items-center gap-1.5">
-              <h3 className="font-semibold text-foreground">计算后端</h3>
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <CircleHelp className="h-4 w-4 cursor-help text-muted-foreground" />
-                  </TooltipTrigger>
-                  <TooltipContent className="max-w-xs text-xs">
-                    GFN2-xTB 默认按结合位点生成初猜，最多精修三个候选。Psi4 可对入选构型做单点计算或继续弛豫，两种方式均报告 CP 校正的相互作用能。
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-            </div>
+            <h3 className="font-semibold text-foreground">计算后端</h3>
             <RadioGroup value={backend} onValueChange={(v) => setBackend(v as DftBackend)} disabled={running}>
               <div className="flex items-center space-x-2">
                 <RadioGroupItem value="xtb" id="b-xtb" />
@@ -1191,21 +1125,7 @@ export default function Dft() {
           {/* 方法档位（仅 xTB 后端；Psi4 固定 ωB97X-D3BJ/def2-SVP） */}
           {!isPsi4 && (
           <div className="space-y-2 rounded-xl border bg-card p-4">
-            <div className="flex items-center gap-1.5">
-              <h3 className="font-semibold text-foreground">方法档位</h3>
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <CircleHelp className="h-4 w-4 cursor-help text-muted-foreground" />
-                  </TooltipTrigger>
-                  <TooltipContent className="max-w-xs text-xs">
-                    快速（GFN-FF 力场）：秒级出结果，适合粗筛相对比较；
-                    精确（GFN2-xTB 半经验）：通常数十秒，二聚体·二聚体等大体系可能数分钟，
-                    能量与电子结构更可靠。两者均为半经验方法，精确能量请导出几何用 DFT 复算。
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-            </div>
+            <h3 className="font-semibold text-foreground">方法档位</h3>
             <RadioGroup value={method} onValueChange={(v) => setMethod(v as DftMethod)} disabled={running}>
               <div className="flex items-center space-x-2">
                 <RadioGroupItem value="gfn2" id="m-gfn2" />
@@ -1216,29 +1136,13 @@ export default function Dft() {
                 <Label htmlFor="m-gfnff">快速（GFN-FF 力场）</Label>
               </div>
             </RadioGroup>
-            <MethodCitationList citations={citationMap[method] ?? []} />
           </div>
           )}
 
           {/* Psi4 方法 preset（高精度泛函 / 文献口径） */}
           {isPsi4 && (
             <div className="space-y-2 rounded-xl border bg-card p-4">
-              <div className="flex items-center gap-1.5">
-                <h3 className="font-semibold text-foreground">方法 / 基组</h3>
-                <TooltipProvider>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <CircleHelp className="h-4 w-4 cursor-help text-muted-foreground" />
-                    </TooltipTrigger>
-                    <TooltipContent className="max-w-xs text-xs">
-                      高精度泛函（默认）：ωB97X-D3BJ/def2-SVP，色散校正完备，S66 基准实测误差
-                      0.1–0.2 kcal/mol（取向命中时）；文献口径：B3LYP/6-31G(d,p)，对齐刘璐 2021
-                      等 COF 吸附文献的方法学，便于直接对比发表值（无色散校正，绝对值仅供参考）。
-                      两者结合能均经 counterpoise（BSSE）校正。
-                    </TooltipContent>
-                  </Tooltip>
-                </TooltipProvider>
-              </div>
+              <h3 className="font-semibold text-foreground">方法 / 基组</h3>
               <RadioGroup value={psi4Method} onValueChange={(v) => setPsi4Method(v as DftMethod)} disabled={running}>
                 <div className="flex items-center space-x-2">
                   <RadioGroupItem value="wb97xd3bj_svp" id="pm-precision" />
@@ -1246,14 +1150,13 @@ export default function Dft() {
                 </div>
                 <div className="flex items-center space-x-2">
                   <RadioGroupItem value="b3lyp_631gdp" id="pm-literature" />
-                  <Label htmlFor="pm-literature">文献口径（B3LYP/6-31G(d,p)，对齐已发表 COF 吸附计算）</Label>
+                  <Label htmlFor="pm-literature">文献口径（B3LYP/6-31G(d,p)）</Label>
                 </div>
                 <div className="flex items-center space-x-2">
                   <RadioGroupItem value="wb97xd3bj_svp_quick" id="pm-batch" />
-                  <Label htmlFor="pm-batch">批量快速档（ωB97X-D3BJ/def2-SV(P)，多构象初筛用，速度更快）</Label>
+                  <Label htmlFor="pm-batch">批量快速档（ωB97X-D3BJ/def2-SV(P)）</Label>
                 </div>
               </RadioGroup>
-              <MethodCitationList citations={citationMap[psi4Method] ?? []} />
               {/* v1.5.1：并行线程 + 仅结合能模式（大体系 40 分钟级的关键开关） */}
               <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-1">
                 <div className="flex items-center gap-2">
@@ -1301,16 +1204,6 @@ export default function Dft() {
                   用 Psi4 单点复评最多 3 个自动构型
                 </label>
               </div>
-              {estAtoms?.complex_atom_count != null && estAtoms.complex_atom_count > 90
-                && psi4Method !== 'wb97xd3bj_svp_quick' && (
-                <p className="text-xs text-warning">
-                  复合物约 {estAtoms.complex_atom_count} 个原子。全弛豫可能明显增加计算时间。
-                </p>
-              )}
-              <p className="text-xs text-muted-foreground">
-                {psi4Optimize ? '先用 xTB 筛选与弛豫构型，再对入选构型做 Psi4 弛豫和 CP 校正。'
-                  : '在 xTB 预优化几何上做 Psi4 单点计算，报告 CP 校正的相互作用能。'}
-              </p>
             </div>
           )}
 
@@ -1367,17 +1260,7 @@ export default function Dft() {
           {/* 第三步：开始计算 */}
           {isPsi4 && estAtoms?.complex_atom_count != null && estAtoms.complex_atom_count > 50 && (
             <p className="text-xs text-warning">
-              ⏳ 当前组合预估复合物约 {estAtoms.complex_atom_count} 个原子
-              （{isPair
-                ? `分子 A ${estAtoms.x_atom_count != null
-                    ? estAtoms.complex_atom_count - estAtoms.x_atom_count : '?'} + 分子 B ${estAtoms.x_atom_count ?? '?'}`
-                : `二聚体 ${estAtoms.dimer_atom_count ?? '?'} + X ${estAtoms.x_atom_count ?? '?'}`}，含氢口径；&gt;50），
-              Psi4 精度档可能需要 30 分钟以上，请耐心等待；计算在后台进行，期间可切换其他页面。
-            </p>
-          )}
-          {!isPair && xType === 'self_stack' && (
-            <p className="text-xs text-muted-foreground">
-              口径说明：自身堆积的复合物 = 二聚体·二聚体（X 取二聚体自身），复合物原子数约为二聚体的 2 倍——该 2 倍来自自堆积定义本身（结合能表征自聚集/结晶成膜驱动力），并非扩大计算结构。
+              预计 {estAtoms.complex_atom_count} 个原子（含氢），Psi4 可能耗时 30 分钟以上。
             </p>
           )}
           <Button
@@ -1477,14 +1360,6 @@ export default function Dft() {
                   复合物：<span className="font-medium text-foreground">{estAtoms.complex_atom_count}</span>
                 </span>
               </div>
-              <div className="mt-1">
-                {isPair
-                  ? '复合物 = 分子 A + 分子 B'
-                  : xType === 'self_stack'
-                    ? '口径：复合物 = 二聚体 × 2（自堆积定义，非结构扩大）'
-                    : '复合物 = 二聚体 + X'}
-                {!isPair && dimerPreview?.multi_site ? '；多位点单体仅缩合第一个位点' : ''}
-              </div>
             </div>
           )}
 
@@ -1501,14 +1376,9 @@ export default function Dft() {
               </p>
               <p className="mt-1 font-mono text-xs tabular-nums text-muted-foreground">
                 已运行 {String(Math.floor(runningSecs / 60)).padStart(2, '0')}:{String(runningSecs % 60).padStart(2, '0')}
-                {isPsi4 ? ' · Psi4 SCF 阶段可能数十分钟进度不变，属正常计算中' : ''}
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                {isPsi4
-                  ? 'Psi4 真 DFT 精度档通常需要数分钟（大体系可能更久），期间可离开本页，完成后从历史记录查看'
-                  : method === 'gfn2'
-                    ? '精确档位通常需要数十秒，二聚体·二聚体等大体系可能数分钟'
-                    : '快速档位通常数秒内完成'}
+                可离开本页，完成后从历史记录查看。
               </p>
               <div className="mt-4 flex justify-center">
                 <Button
